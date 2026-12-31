@@ -4,9 +4,15 @@
  * they are now from the logs of all the devices. That way no device ever has to
  * update the files of another one, which may be offline or gone for good.
  */
-export type HistoryEvent = LogPosition & {
+export type HistoryEvent = LogPosition & EventBody & {
     // Epoch in milliseconds by the clock of the device
     time: number;
+};
+
+/**
+ * What happened, without who logged it and when
+ */
+export type EventBody = {
     // The notes it happened to, by id, with the path each one had. For restore,
     // the path it has now. Paths get reused, so this is what tells a note from
     // others that were at the same path. Notes the device had no history of yet
@@ -15,7 +21,9 @@ export type HistoryEvent = LogPosition & {
 } & (
     // Also of folders, meaning everything inside
     { type: "rename", from: string, to: string } |
-    { type: "delete" } |
+    // isGuess: it wasn't deleted in the app, it just isn't there. It may have
+    // been moved
+    { type: "delete", isGuess?: true } |
     // The note was locked, taking its history with it. captured has, for each
     // chain id, the name of the newest version that was taken: each device
     // removes those from its own files, and keeps any it hadn't synced by then
@@ -53,6 +61,8 @@ export interface ChainLocation {
     path: string;
     // When the note was deleted, null if it wasn't
     deletedAt: number | null;
+    // Only if it was deleted: no device saw it, see EventBody
+    isGuess?: true;
     locked: boolean;
 }
 
@@ -73,7 +83,11 @@ function knewAboutId(a: LogPosition, id: string): boolean {
     return (a.device == device) ? (a.seq >= seq) : (seq <= (a.seen[device] ?? 0));
 }
 
-function movePath(path: string, from: string, to: string): string | null {
+function isGuess(event: HistoryEvent): boolean {
+    return (event.type == "delete") && (event.isGuess == true);
+}
+
+export function movePath(path: string, from: string, to: string): string | null {
     if (path == from) {
         return to;
     }
@@ -161,7 +175,14 @@ export function locateChain(start: ChainStart, events: HistoryEvent[]): ChainLoc
             return false;
         }
         const last = applied[applied.length - 1];
-        if ((last != undefined) ? (knewAbout(event, last) || knewAbout(last, event)) : knewAboutId(event, start.note)) {
+        if ((last != undefined) && (knewAbout(last, event) || (knewAbout(event, last) && (last.notes[start.note] != undefined)))) {
+            return false;
+        }
+        // One that names the note has it right about all it knew of
+        if (applied.some(other => (other.notes[start.note] != undefined) && knewAbout(other, event))) {
+            return false;
+        }
+        if (((last == undefined) || knewAbout(event, last)) && knewAboutId(event, start.note)) {
             return false;
         }
         // If it names another note at that path, and this one was started
@@ -200,6 +221,91 @@ export function locateChain(start: ChainStart, events: HistoryEvent[]): ChainLoc
         }
         applied.push(event);
     }
-    const del = locked ? undefined : deletes.find(event => (event.notes[start.note] == path) && applied.every(other => knewAbout(event, other)));
-    return { path, deletedAt: (del != undefined) ? del.time : null, locked };
+    const valid = locked ? [] : deletes.filter(event => (event.notes[start.note] == path) && applied.every(other => knewAbout(event, other)));
+    const del = valid.find(event => !isGuess(event)) ?? valid[0];
+    return { path, deletedAt: (del != undefined) ? del.time : null, ...((del != undefined) && isGuess(del) ? { isGuess: true } : {}), locked };
+}
+
+/**
+ * Locates chains without going through all the events for each one, there can
+ * be thousands of both.
+ */
+export class EventIndex {
+    // The position of each event in the order of sortEvents
+    private readonly order = new Map<HistoryEvent, number>();
+    private readonly byNote = new Map<string, HistoryEvent[]>();
+    // Renames and locks, by the path they're about
+    private readonly byPath = new Map<string, HistoryEvent[]>();
+    private readonly sorted: HistoryEvent[];
+
+    constructor(events: HistoryEvent[]) {
+        this.sorted = sortEvents(events);
+        const add = (map: Map<string, HistoryEvent[]>, key: string, event: HistoryEvent) => {
+            const list = map.get(key);
+            if (list == undefined) {
+                map.set(key, [event]);
+            } else {
+                list.push(event);
+            }
+        };
+        this.sorted.forEach((event, i) => {
+            this.order.set(event, i);
+            Object.keys(event.notes).forEach(note => add(this.byNote, note, event));
+            if (event.type == "rename") {
+                add(this.byPath, event.from, event);
+            } else if (event.type == "lock") {
+                add(this.byPath, event.path, event);
+            }
+        });
+    }
+
+    /**
+     * @return the same as locateChain with all the events
+     */
+    locate(start: ChainStart): ChainLocation {
+        return locateChain(start, this.getRelevant(start));
+    }
+
+    /**
+     * @return true if the note may have been locked or renamed without being
+     *         told apart from another one: a lock at any of the paths it had,
+     *         or a rename by a device that didn't have its history
+     */
+    isDoubtful(starts: ChainStart[]): boolean {
+        return starts.some(start => this.getRelevant(start).some(event => (event.type == "lock") ||
+            ((event.type == "rename") && (event.notes[start.note] == undefined) && !knewAbout(event, start) && !knewAbout(start, event))));
+    }
+
+    /**
+     * @return the events that name the note or are about any path it may have
+     *         had, at least. Sorted
+     */
+    private getRelevant(start: ChainStart): HistoryEvent[] {
+        const named = this.byNote.get(start.note) ?? [];
+        const relevant = new Set(named);
+        const paths = new Set([start.path]);
+        for (const event of named) {
+            const at = event.notes[start.note];
+            paths.add(at);
+            if (event.type == "rename") {
+                paths.add(movePath(at, event.from, event.to) ?? at);
+            }
+        }
+        // Note the set grows while going through it
+        for (const path of paths) {
+            if (paths.size > 200) {
+                // Renames in circles can make up endless paths
+                return this.sorted;
+            }
+            for (let i = path.length; i > 0; i = path.lastIndexOf("/", i - 1)) {
+                for (const event of this.byPath.get(path.slice(0, i)) ?? []) {
+                    relevant.add(event);
+                    if (event.type == "rename") {
+                        paths.add(event.to + path.slice(i));
+                    }
+                }
+            }
+        }
+        return Array.from(relevant).sort((a, b) => this.order.get(a)! - this.order.get(b)!);
+    }
 }

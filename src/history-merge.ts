@@ -1,3 +1,4 @@
+import { getEditIsDiff } from "./edit-names";
 import { HistoryChain, HistoryVersion } from "./history-chain";
 
 /**
@@ -31,18 +32,40 @@ export function mergeVersions(lists: HistoryVersion[][]): HistoryVersion[] {
 }
 
 /**
- * Rejects if any of the chains is damaged
+ * @return the versions without the ones that change nothing
  */
-export async function mergeChains(chains: HistoryChain[]): Promise<HistoryChain | null> {
-    if (chains.length <= 1) {
+export function dropRepeated(versions: HistoryVersion[]): HistoryVersion[] {
+    return versions.filter(({ text }, i) => (i == 0) || (text != versions[i - 1].text));
+}
+
+async function hasRepeated(chain: HistoryChain): Promise<boolean> {
+    let numEmpty = 0;
+    for (const filename of chain.getEditFilenames()) {
+        // The diff between two equal texts is empty. An empty text is always
+        // kept in full, in that case two may not be together but could be
+        if (((await chain.getEditData(filename)) == "") && (getEditIsDiff(filename) || (++numEmpty > 1))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Merge chains of the same note into one to look at, without repeated versions.
+ *
+ * @param onDamaged called with each version that can't be rebuilt, they're left
+ *        out
+ */
+export async function mergeChains(chains: HistoryChain[], onDamaged: (error: unknown) => void): Promise<HistoryChain | null> {
+    if ((chains.length == 0) || ((chains.length == 1) && !(await hasRepeated(chains[0])))) {
         // Nothing to merge, don't rebuild and diff every version again
         return chains[0] ?? null;
     }
     const lists: HistoryVersion[][] = [];
     for (const chain of chains) {
-        lists.push(await chain.getVersions());
+        lists.push(await chain.getVersions(onDamaged));
     }
-    const merged = await HistoryChain.fromVersions(mergeVersions(lists));
+    const merged = await HistoryChain.fromVersions(dropRepeated(mergeVersions(lists)));
     // Load it back so the compressed sizes are known
     return await HistoryChain.load(await merged.toData());
 }

@@ -3,19 +3,7 @@ import { DiffMatchPatch } from "diff-match-patch-ts";
 // this is the recommended way
 import JSZip from "jszip";
 import { buildEditFilename, getEditEpoch, getEditIsDiff, isValidEditFilename, sortEdits } from "./edit-names";
-import { logInfo, logWarn } from "./log";
-
-/**
- * How much history to keep, Infinity for no limit
- */
-export interface HistoryLimits {
-    maxEdits: number;
-    maxEditAgeMs: number;
-    // Maximum compressed size in bytes of the whole chain
-    maxSizeBytes: number;
-}
-
-export const NO_LIMITS: HistoryLimits = { maxEdits: Infinity, maxEditAgeMs: Infinity, maxSizeBytes: Infinity };
+import { logInfo } from "./log";
 
 export interface HistoryVersion {
     // Epoch in milliseconds, whole seconds. Unique in a chain
@@ -82,33 +70,46 @@ function makePatch(from: string, to: string): string | null {
  * Only deals with the contents, where they're saved is up to the HistoryStore.
  */
 export class HistoryChain {
-    private constructor(
-        private readonly zip: JSZip,
-        // Size in bytes of the data the chain was loaded from
-        readonly sizeBytes: number
-    ) {}
+    private constructor(private readonly zip: JSZip) {}
 
     static empty(): HistoryChain {
-        return new HistoryChain(new JSZip(), 0);
+        return new HistoryChain(new JSZip());
     }
 
     static async load(data: ArrayBuffer): Promise<HistoryChain> {
         // XXX Review perf notes at https://stuk.github.io/jszip/documentation/limitations.html
         const zip = new JSZip();
         await zip.loadAsync(data);
-        return new HistoryChain(zip, data.byteLength);
+        return new HistoryChain(zip);
     }
 
     /**
-     * @param entries what getEditFilenames, getEditData and getEditTrueTime
-     *        return for each version
+     * @param entries the versions as kept in another zip, see getEntry. They
+     *        aren't copied nor uncompressed
      */
-    static fromEditData(entries: { filename: string, data: string, trueTime?: number | null }[]): HistoryChain {
+    static fromEntries(entries: { filename: string, entry: JSZip.JSZipObject, trueTime?: number | null }[]): HistoryChain {
         const zip = new JSZip();
-        for (const { filename, data, trueTime } of entries) {
-            zip.file(filename, data, { comment: trueTimeToComment(trueTime), compression: "DEFLATE" });
+        for (const { filename, entry, trueTime } of entries) {
+            entry.comment = trueTimeToComment(trueTime) as string;
+            zip.files[filename] = entry;
         }
-        return new HistoryChain(zip, 0);
+        return new HistoryChain(zip);
+    }
+
+    /**
+     * @return a chain that can be changed without changing this one
+     */
+    copy(): HistoryChain {
+        const zip = new JSZip();
+        Object.assign(zip.files, this.zip.files);
+        return new HistoryChain(zip);
+    }
+
+    /**
+     * @return the zip entry of a version, to put it in another zip
+     */
+    getEntry(filename: string): JSZip.JSZipObject {
+        return this.zip.files[filename];
     }
 
     /**
@@ -142,19 +143,30 @@ export class HistoryChain {
         return (comment && isValidEditFilename(comment)) ? getEditEpoch(comment) : null;
     }
 
+    /**
+     * @return the size of a version in the file it was loaded from, 0 if it was
+     *         added later
+     */
     getEditCompressedSize(filename: string): number {
         // The only way of getting the file size is by accessing
         // the internal field _data
         // See https://github.com/Stuk/jszip/issues/247
-        const file = this.zip.file(filename);
         // Guard against a missing entry (eg the name doesn't round trip after
-        // normalization) or an unexpected JSZip internal shape, so callers in
-        // the purge and calendar paths don't throw on a corrupt history file
-        if ((file == null) || (file._data == null)) {
-            logWarn("Unable to get compressed size for edit", filename);
-            return 0;
-        }
-        return file._data.compressedSize;
+        // normalization) or an unexpected JSZip internal shape, so callers
+        // don't throw or get a NaN
+        return (this.zip.file(filename) as any)?._data?.compressedSize ?? 0;
+    }
+
+    getCompressedSize(): number {
+        return this.getEditFilenames().reduce((size, filename) => size + this.getEditCompressedSize(filename), 0);
+    }
+
+    /**
+     * @return the size in bytes of the text of a version stored in full, null
+     *         if it was added after loading the chain
+     */
+    getEditTextSize(filename: string): number | null {
+        return (this.zip.file(filename) as any)?._data?.uncompressedSize ?? null;
     }
 
     /**
@@ -164,23 +176,33 @@ export class HistoryChain {
      *         that a missing version can go unnoticed: a chain doesn't know
      *         which ones it should have, see HistoryFile for that
      */
-    async getVersions(): Promise<HistoryVersion[]> {
+    async getVersions(onDamaged?: (error: unknown) => void): Promise<HistoryVersion[]> {
         const dmpobj = new DiffMatchPatch();
         const versions: HistoryVersion[] = [];
         let text: string | null = null;
         for (const filename of this.getEditFilenames()) {
-            const data = await this.getEditData(filename);
-            if (!getEditIsDiff(filename)) {
-                text = data;
-            } else {
-                if (text == null) {
-                    throw new Error("Edit " + filename + " has no newer full version to rebuild it from");
+            try {
+                const data = await this.getEditData(filename);
+                if (!getEditIsDiff(filename)) {
+                    text = data;
+                } else {
+                    if (text == null) {
+                        throw new Error("Edit " + filename + " has no newer full version to rebuild it from");
+                    }
+                    const [patched, applied]: [string, boolean[]] = dmpobj.patch_apply(dmpobj.patch_fromText(data), text) as any;
+                    if (applied.includes(false)) {
+                        throw new Error("Edit " + filename + " doesn't match the version after it");
+                    }
+                    text = patched;
                 }
-                const [patched, applied]: [string, boolean[]] = dmpobj.patch_apply(dmpobj.patch_fromText(data), text) as any;
-                if (applied.includes(false)) {
-                    throw new Error("Edit " + filename + " doesn't match the version after it");
+            } catch (e) {
+                if (onDamaged == undefined) {
+                    throw e;
                 }
-                text = patched;
+                // Neither can the older ones, up to the next one in full
+                onDamaged(e);
+                text = null;
+                continue;
             }
             const trueTime = this.getEditTrueTime(filename);
             versions.push({ time: getEditEpoch(filename), text: text, ...((trueTime != null) ? { trueTime } : {}) });
@@ -195,7 +217,7 @@ export class HistoryChain {
     static async fromVersions(versions: HistoryVersion[]): Promise<HistoryChain> {
         const chain = HistoryChain.empty();
         for (const { time, trueTime, text } of versions) {
-            if (!(await chain.addVersion(text, time, NO_LIMITS, { trueTime, keepRepeated: true }))) {
+            if (!(await chain.addVersion(text, time, { trueTime, keepRepeated: true }))) {
                 throw new Error("Version " + buildEditFilename(time, false) + " can't follow the previous one");
             }
         }
@@ -203,16 +225,15 @@ export class HistoryChain {
     }
 
     /**
-     * Store a new version in full, turning the previous newest one into a diff,
-     * after purging the versions over the limits.
+     * Store a new version in full, turning the previous newest one into a diff.
      *
      * @param options trueTime: see HistoryVersion. keepRepeated: store it even
      *        if the text is the same as in the previous version
-     * @return false if there's nothing to store, in which case the chain may
-     *         have been purged but shouldn't be saved
+     * @return false if there's nothing to store, or there's already a version
+     *         in that second
      */
-    async addVersion(text: string, mtime: number, limits: HistoryLimits, options: { trueTime?: number, keepRepeated?: boolean } = {}): Promise<boolean> {
-        const filenames = this.purge(limits);
+    async addVersion(text: string, mtime: number, options: { trueTime?: number, keepRepeated?: boolean } = {}): Promise<boolean> {
+        const filenames = this.getEditFilenames();
         const newestTime = (filenames.length > 0) ? getEditEpoch(filenames[0]) : -Infinity;
         if (mtime < newestTime) {
             // The note was replaced with an older file, or the clock was ahead
@@ -327,50 +348,13 @@ export class HistoryChain {
     }
 
     /**
-     * Remove the versions over the limits, oldest first, leaving room for one
-     * incoming version.
-     *
-     * @return the names of the versions left, most recent first
+     * Remove the versions saved before the given time. The rest don't need them
      */
-    private purge(limits: HistoryLimits): string[] {
-        const filepaths = this.getEditFilenames();
-        let todayUTC = new Date().getTime();
-        let zipFileSize = this.sizeBytes;
-        while (filepaths.length > 0) {
-            let purge = false;
-            // Note entries are purged last entry first
-            let filepath = filepaths[filepaths.length-1];
-            // Note there's a new edit incoming, so check max number of
-            // edits for equality too
-            if (filepaths.length >= limits.maxEdits) {
-                logInfo("Will purge entry", filepath, "over max count", 
-                    filepaths.length, ">", limits.maxEdits)
-                purge = true;
+    removeOlderThan(time: number) {
+        for (const filename of this.getEditFilenames()) {
+            if (getEditEpoch(filename) < time) {
+                this.zip.remove(filename);
             }
-            let filepathAgeMs = todayUTC - getEditEpoch(filepath);
-            if (filepathAgeMs > limits.maxEditAgeMs) {
-                logInfo("Will purge entry", filepath, "over max age", 
-                    filepathAgeMs * 1000, ">", limits.maxEditAgeMs * 1000);
-                purge = true;
-            }
-            if (zipFileSize > limits.maxSizeBytes) {
-                logInfo("Will purge entry", filepath, "over max size", 
-                    zipFileSize, ">", limits.maxSizeBytes);
-                // XXX Instead of just purging this could do something
-                //     smarter like merging entries which could also
-                //     decrease the history file size?
-                purge = true;
-                zipFileSize -= this.getEditCompressedSize(filepath);
-            }
-            if (!purge) {
-                // Entries are purged from the end, loop can exit if
-                // this entry is not purged
-                break;
-            }
-            logInfo("Purging entry", filepath);
-            filepaths.pop();
-            this.zip.remove(filepath);
         }
-        return filepaths;
     }
 }

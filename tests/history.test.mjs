@@ -1,20 +1,10 @@
 // Run with: pnpm test
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
-import esbuild from "esbuild";
+import { loadModules } from "./load-modules.mjs";
 
-const bundle = await esbuild.build({
-    stdin: {
-        contents: ["history-chain", "history-merge", "history-file", "history-events"].map(m => `export * from "./src/${m}";`).join("\n"),
-        resolveDir: process.cwd(),
-        loader: "ts",
-    },
-    bundle: true, write: false, format: "cjs", platform: "node",
-});
-const mod = { exports: {} };
-new Function("module", "exports", "require", bundle.outputFiles[0].text)(mod, mod.exports, createRequire(import.meta.url));
-const { HistoryChain, HistoryFile, NO_LIMITS, mergeChains, mergeVersions, locateChain, sortEvents, getLogId } = mod.exports;
+const { HistoryChain, HistoryFile, EventIndex, mergeChains, mergeVersions, locateChain, sortEvents, getLogId, JSZip } =
+    await loadModules("history-chain", "history-merge", "history-file", "history-events");
 
 const T = 1767225600000;
 const v = (seconds, text) => ({ time: T + seconds * 1000, text });
@@ -56,8 +46,13 @@ test("a chain with a damaged diff is refused", async () => {
     const chain = await HistoryChain.fromVersions([v(0, "a long enough first text\n".repeat(5)), v(1, "a long enough first text\n".repeat(5) + "x")]);
     const [newest, oldest] = chain.getEditFilenames();
     const diff = await chain.getEditData(oldest);
-    await assert.rejects(HistoryChain.fromEditData([{ filename: newest, data: "unrelated" }, { filename: oldest, data: diff }]).getVersions());
-    await assert.rejects(HistoryChain.fromEditData([{ filename: oldest, data: diff }]).getVersions());
+    const load = async files => {
+        const zip = new JSZip();
+        Object.entries(files).forEach(([filename, data]) => zip.file(filename, data));
+        return await HistoryChain.load(await zip.generateAsync({ type: "arraybuffer" }));
+    };
+    await assert.rejects(async () => (await load({ [newest]: "unrelated", [oldest]: diff })).getVersions());
+    await assert.rejects(async () => (await load({ [oldest]: diff })).getVersions());
 });
 
 test("merging shows shared versions once and is the same in any order", () => {
@@ -98,24 +93,24 @@ test("merging again changes nothing, whatever the steps", async () => {
 test("merging never changes which version of a chain is the newest", async () => {
     // Saved with the clock an hour ahead, and then with the right time
     const chain = await HistoryChain.fromVersions([v(0, "a"), v(3600, "b")]);
-    await chain.addVersion("c", T + 60000, NO_LIMITS);
-    await chain.addVersion("d", T + 120000, NO_LIMITS);
+    await chain.addVersion("c", T + 60000);
+    await chain.addVersion("d", T + 120000);
     const versions = await chain.getVersions();
     assert.deepEqual(mergeVersions([[v(0, "a")], versions]), versions);
 });
 
 test("a version older than the newest one is still added as the newest", async () => {
     const chain = await HistoryChain.fromVersions([v(0, "a"), v(10, "b")]);
-    assert.ok(await chain.addVersion("c", T + 5000, NO_LIMITS));
+    assert.ok(await chain.addVersion("c", T + 5000));
     assert.deepEqual(await chain.getVersions(), [v(0, "a"), v(10, "b"), v(11, "c")]);
 });
 
 test("merged chains rebuild every version", async () => {
     const all = randomVersions(7, 40);
     const lists = [all.filter((_, i) => i % 3 == 0), all.filter((_, i) => i % 3 != 0), all.slice(5, 12)];
-    const merged = await mergeChains(await Promise.all(lists.map(l => HistoryChain.fromVersions(l))));
+    const merged = await mergeChains(await Promise.all(lists.map(l => HistoryChain.fromVersions(l))), assert.fail);
     assert.deepEqual(await merged.getVersions(), all);
-    assert.equal(await mergeChains([]), null);
+    assert.equal(await mergeChains([], assert.fail), null);
 });
 
 test("a history file keeps many notes apart", async () => {
@@ -138,7 +133,7 @@ test("a history file keeps many notes apart", async () => {
     }
     // A loaded chain can be added to and saved again
     const c = loaded.chains.get("d-3").chain;
-    await c.addVersion("new", T + 1e7, NO_LIMITS);
+    await c.addVersion("new", T + 1e7);
     const again = await HistoryFile.load(await loaded.toData());
     assert.equal((await again.chains.get("d-3").chain.getVersions()).length, expected.get("d-3").versions.length + 1);
 });
@@ -184,6 +179,7 @@ function log() {
         // Whatever order the logs are read in, the answer has to be the same
         locate(start) {
             const result = locateChain(start, sortEvents(events));
+            assert.deepEqual(new EventIndex(events).locate(start), result);
             assert.deepEqual(locateChain(start, sortEvents(events.slice().reverse())), result);
             return result;
         },
@@ -236,6 +232,13 @@ test("a rename that synced as a delete keeps the history", () => {
     l.rename("A", 100, "x", "y", { "A-1": "x" });
     l.del("B", 200, { "A-1": "x" }, { A: 2 });
     assert.deepEqual(l.locate(c), live("y"));
+});
+
+test("a device that never had the history of a note can rename it several times", () => {
+    const l = log(), start = l.start("A", "a.md");
+    l.rename("B", 10, "a.md", "f/a.md", {});
+    l.rename("B", 20, "f", "g", {});
+    assert.deepEqual(l.locate(start), live("g/a.md"));
 });
 
 test("a new note with the name of an earlier one isn't affected by it", () => {
@@ -303,9 +306,49 @@ test("a restore corrects whatever the logs had wrong", () => {
     assert.deepEqual(l.locate(c), deleted("x", 200));
 });
 
+test("a rename isn't applied again after another device logs where the note is", () => {
+    const l = log();
+    const c = l.start("A", "f/n");
+    // A folder was renamed there and back, and the note is only in the second
+    l.rename("A", 10, "h", "f", {});
+    l.rename("A", 11, "f", "h", { "A-1": "f/n" });
+    assert.deepEqual(l.locate(c), live("h/n"));
+    l.restore("B", 12, { "A-1": "h/n" }, { A: 1 });
+    assert.deepEqual(l.locate(c), live("h/n"));
+});
+
 test("events of a newer version of the plugin are ignored", () => {
     const l = log();
     const c = l.start("A", "x");
     const event = { type: "new", device: "A", seq: 2, time: 1, seen: {}, notes: { "A-1": "y" } };
     assert.deepEqual(locateChain(c, [event]), live("x"));
+});
+
+test("looking up only the events about a note gives the same as using all", () => {
+    let seed = 5;
+    const r = n => (seed = (seed * 48271) % 2147483647) % n;
+    const paths = ["a.md", "f/a.md", "f/b.md", "f/g/a.md", "g/a.md", "g/b.md"];
+    const folders = ["f", "f/g", "g", "h"];
+    for (let run = 0; run < 1500; run++) {
+        const l = log(), starts = [];
+        const seqs = { A: 0, B: 0 };
+        for (let i = 0; i < 14; i++) {
+            const device = "AB"[r(2)], other = (device == "A") ? "B" : "A";
+            const seen = { [other]: r(seqs[other] + 1) };
+            const time = r(1000);
+            seqs[device]++;
+            const notes = {};
+            starts.forEach(s => { if (r(3) == 0) { notes[s.note] = paths[r(paths.length)]; } });
+            const kind = r(6);
+            if (kind <= 1) {
+                starts.push(l.start(device, paths[r(paths.length)], seen, (starts.length && r(3) == 0) ? starts[r(starts.length)].note : undefined));
+            } else if (kind == 2) {
+                l.rename(device, time, ...(r(2) ? [paths[r(paths.length)], paths[r(paths.length)]] : [folders[r(4)], folders[r(4)]]), notes, seen);
+            } else {
+                [l.del, (d, t, n, s) => l.lock(d, t, paths[r(paths.length)], n, s), l.restore][kind - 3](device, time, notes, seen);
+            }
+        }
+        // locate checks one against the other
+        starts.forEach(s => l.locate(s));
+    }
 });
