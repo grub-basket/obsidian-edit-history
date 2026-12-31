@@ -2,7 +2,7 @@ import { DiffMatchPatch } from "diff-match-patch-ts";
 // @ts-ignore: Complains about default export this way, but since jszip 3.10
 // this is the recommended way
 import JSZip from "jszip";
-import { buildEditFilename, getEditEpoch, isValidEditFilename, sortEdits } from "./edit-names";
+import { buildEditFilename, getEditEpoch, getEditIsDiff, isValidEditFilename, sortEdits } from "./edit-names";
 import { logInfo, logWarn } from "./log";
 
 /**
@@ -13,6 +13,16 @@ export interface HistoryLimits {
     maxEditAgeMs: number;
     // Maximum compressed size in bytes of the whole chain
     maxSizeBytes: number;
+}
+
+export const NO_LIMITS: HistoryLimits = { maxEdits: Infinity, maxEditAgeMs: Infinity, maxSizeBytes: Infinity };
+
+export interface HistoryVersion {
+    // Epoch in milliseconds, whole seconds. Unique in a chain
+    time: number;
+    // When it was really saved, if that second was taken in the chain
+    trueTime?: number;
+    text: string;
 }
 
 //     - revision/edit: each individual file stored inside the zip
@@ -36,6 +46,13 @@ export interface HistoryLimits {
 //       that requires the file in order to be applied. Only has
 //       delete and insert operations, equal has been removed so
 //       they cannot be applied without the original file
+
+/**
+ * The true time of a version goes in the comment of its zip entry
+ */
+function trueTimeToComment(trueTime?: number | null): string | null {
+    return (trueTime == null) ? null : buildEditFilename(trueTime, true);
+}
 
 /**
  * @return the patch in text form that turns one text into another, or null if
@@ -83,6 +100,18 @@ export class HistoryChain {
     }
 
     /**
+     * @param entries what getEditFilenames, getEditData and getEditTrueTime
+     *        return for each version
+     */
+    static fromEditData(entries: { filename: string, data: string, trueTime?: number | null }[]): HistoryChain {
+        const zip = new JSZip();
+        for (const { filename, data, trueTime } of entries) {
+            zip.file(filename, data, { comment: trueTimeToComment(trueTime), compression: "DEFLATE" });
+        }
+        return new HistoryChain(zip, 0);
+    }
+
+    /**
      * @return the names of the stored versions, most recent first
      */
     getEditFilenames(): string[] {
@@ -105,6 +134,14 @@ export class HistoryChain {
         return await this.zip.file(filename).async("string");
     }
 
+    /**
+     * @return see HistoryVersion.trueTime, null if it's the time in the name
+     */
+    getEditTrueTime(filename: string): number | null {
+        const comment: string | null = this.zip.file(filename).comment;
+        return (comment && isValidEditFilename(comment)) ? getEditEpoch(comment) : null;
+    }
+
     getEditCompressedSize(filename: string): number {
         // The only way of getting the file size is by accessing
         // the internal field _data
@@ -121,13 +158,60 @@ export class HistoryChain {
     }
 
     /**
+     * Rebuild the full text of every version.
+     *
+     * @return the versions, oldest first. Rejects if one can't be rebuilt. Note
+     *         that a missing version can go unnoticed: a chain doesn't know
+     *         which ones it should have, see HistoryFile for that
+     */
+    async getVersions(): Promise<HistoryVersion[]> {
+        const dmpobj = new DiffMatchPatch();
+        const versions: HistoryVersion[] = [];
+        let text: string | null = null;
+        for (const filename of this.getEditFilenames()) {
+            const data = await this.getEditData(filename);
+            if (!getEditIsDiff(filename)) {
+                text = data;
+            } else {
+                if (text == null) {
+                    throw new Error("Edit " + filename + " has no newer full version to rebuild it from");
+                }
+                const [patched, applied]: [string, boolean[]] = dmpobj.patch_apply(dmpobj.patch_fromText(data), text) as any;
+                if (applied.includes(false)) {
+                    throw new Error("Edit " + filename + " doesn't match the version after it");
+                }
+                text = patched;
+            }
+            const trueTime = this.getEditTrueTime(filename);
+            versions.push({ time: getEditEpoch(filename), text: text, ...((trueTime != null) ? { trueTime } : {}) });
+        }
+        return versions.reverse();
+    }
+
+    /**
+     * @param versions oldest first, at least one second apart, see
+     *        mergeVersions
+     */
+    static async fromVersions(versions: HistoryVersion[]): Promise<HistoryChain> {
+        const chain = HistoryChain.empty();
+        for (const { time, trueTime, text } of versions) {
+            if (!(await chain.addVersion(text, time, NO_LIMITS, { trueTime, keepRepeated: true }))) {
+                throw new Error("Version " + buildEditFilename(time, false) + " can't follow the previous one");
+            }
+        }
+        return chain;
+    }
+
+    /**
      * Store a new version in full, turning the previous newest one into a diff,
      * after purging the versions over the limits.
      *
+     * @param options trueTime: see HistoryVersion. keepRepeated: store it even
+     *        if the text is the same as in the previous version
      * @return false if there's nothing to store, in which case the chain may
      *         have been purged but shouldn't be saved
      */
-    async addVersion(text: string, mtime: number, limits: HistoryLimits): Promise<boolean> {
+    async addVersion(text: string, mtime: number, limits: HistoryLimits, options: { trueTime?: number, keepRepeated?: boolean } = {}): Promise<boolean> {
         const filenames = this.purge(limits);
         const newestTime = (filenames.length > 0) ? getEditEpoch(filenames[0]) : -Infinity;
         if (mtime < newestTime) {
@@ -172,7 +256,7 @@ export class HistoryChain {
 
             logInfo("unpacking " + mostRecentFilename);
             let prevFileData = await mostRecentFile.async("string");
-            if (text != prevFileData) {
+            if ((text != prevFileData) || options.keepRepeated) {
                 const patch = makePatch(text, prevFileData);
 
                 // XXX Don't save the version if it has less than a
@@ -203,7 +287,7 @@ export class HistoryChain {
                     //     - To prevent bad dates
                     //
                     await this.zip.file(mostRecentFilename, patch,
-                        { date: mostRecentFile.date, compression:"DEFLATE" });
+                        { date: mostRecentFile.date, comment: mostRecentFile.comment, compression:"DEFLATE" });
                 }
             } else {
                 logInfo("No changes detected, ignoring");
@@ -234,7 +318,7 @@ export class HistoryChain {
         // see https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT
         let dateWithOffset = new Date(mtime - new Date().getTimezoneOffset() * 60000);
         logInfo("Storing", newFilename, " with date", dateWithOffset);
-        this.zip.file(newFilename, text, { date: dateWithOffset, compression:"DEFLATE" });
+        this.zip.file(newFilename, text, { date: dateWithOffset, comment: trueTimeToComment(options.trueTime), compression:"DEFLATE" });
         return true;
     }
 
