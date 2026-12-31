@@ -38,6 +38,28 @@ export interface HistoryLimits {
 //       they cannot be applied without the original file
 
 /**
+ * @return the patch in text form that turns one text into another, or null if
+ *         there's none that does it exactly.
+ *
+ * diff-match-patch compares UTF-16 units, so changing an emoji for another one
+ * can split it in half, and then patch_toText throws. Patches are also applied
+ * by approximate matching, so check that this one gives the exact text back.
+ */
+function makePatch(from: string, to: string): string | null {
+    const dmpobj = new DiffMatchPatch();
+    try {
+        // @ts-ignore: complains about missing opt_c, but
+        // passing only two arguments is actually allowed by the
+        // diff-match-patch API
+        const patch = dmpobj.patch_toText(dmpobj.patch_make(from, to));
+        return (dmpobj.patch_apply(dmpobj.patch_fromText(patch), from)[0] == to) ? patch : null;
+    } catch (e) {
+        logInfo("Can't store the edit as a diff, keeping it in full", e);
+        return null;
+    }
+}
+
+/**
  * All the stored versions of one note: the newest in full, older ones as the
  * diff to go back from the next newer version (or in full when that's smaller).
  * Only deals with the contents, where they're saved is up to the HistoryStore.
@@ -106,8 +128,15 @@ export class HistoryChain {
      *         have been purged but shouldn't be saved
      */
     async addVersion(text: string, mtime: number, limits: HistoryLimits): Promise<boolean> {
-        const newFilename = buildEditFilename(mtime, false);
         const filenames = this.purge(limits);
+        const newestTime = (filenames.length > 0) ? getEditEpoch(filenames[0]) : -Infinity;
+        if (mtime < newestTime) {
+            // The note was replaced with an older file, or the clock was ahead
+            // before. The new version has to be the newest anyway, the others
+            // are rebuilt from it
+            mtime = newestTime + 1000;
+        }
+        const newFilename = buildEditFilename(mtime, false);
 
         if (filenames.length > 0) {
             // Diff the latest stored edit against the incoming file
@@ -143,13 +172,8 @@ export class HistoryChain {
 
             logInfo("unpacking " + mostRecentFilename);
             let prevFileData = await mostRecentFile.async("string");
-            const dmpobj = new DiffMatchPatch();
-            // @ts-ignore: complains about missing opt_c, but
-            // passing only two arguments is actually allowed by the
-            // diff-match-patch API
-            let diffs = dmpobj.patch_make(text, prevFileData.toString());
-            if (diffs.length > 0) {
-                let patch = dmpobj.patch_toText(diffs);
+            if (text != prevFileData) {
+                const patch = makePatch(text, prevFileData);
 
                 // XXX Don't save the version if it has less than a
                 //     given size in bytes? (but it has already done the
@@ -159,8 +183,8 @@ export class HistoryChain {
                 //     control chars?)
 
                 // Don't bother replacing with the diffed version if
-                // the diff is larger than the original
-                if (patch.length < prevFileData.length) {
+                // the diff is larger than the original, or there's none
+                if ((patch != null) && (patch.length < prevFileData.length)) {
                     // Replace the previous version with a diff wrt the
                     // newest version
                     logInfo("Removing ", mostRecentFilename);
