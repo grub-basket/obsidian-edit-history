@@ -129,10 +129,10 @@ interface EditHistorySettings {
     // Epoch in milliseconds of the last extension scan, 0 if never scanned
     lastExtensionScanTime: number;
     substringBlacklist: string;
-    // Skip capturing history while Obsidian Sync is actively syncing, to avoid
+    // Don't capture changes Obsidian Sync downloads from other devices, to avoid
     // the feedback loop where a synced note write triggers a history write that
     // then has to be synced (and can conflict across devices)
-    pauseDuringSync: boolean;
+    skipSyncedChanges: boolean;
     showOnStatusBar: boolean;
     diffDisplayFormat: string;
     showWhitespace: boolean;
@@ -151,7 +151,7 @@ const DEFAULT_SETTINGS: EditHistorySettings = {
     extensionScanInterval: "weekly",
     lastExtensionScanTime: 0,
     substringBlacklist: "",
-    pauseDuringSync: true,
+    skipSyncedChanges: true,
     showOnStatusBar: true,
     diffDisplayFormat: DiffDisplayFormat.Inline,
     showWhitespace: true,
@@ -275,19 +275,39 @@ export default class EditHistory extends Plugin {
     }
 
     /**
-     * @return true if the Obsidian Sync core plugin is enabled and currently
-     *         syncing. Uses the sync plugin's internal instance, which is not a
-     *         public API, so it's wrapped in a try/catch and treated as "not
-     *         syncing" if the shape ever changes. Only detects the official
-     *         Obsidian Sync; filesystem/third-party sync isn't observable here.
+     * @return true if the file's current contents were just downloaded from
+     *         another device by Obsidian Sync, rather than edited here.
+     *
+     * Whether Sync is busy can't answer this: Sync listens to the same vault
+     * "modify" event, is registered first, and marks itself as syncing right
+     * away, so by the time this plugin hears about an edit Sync is always
+     * "syncing", local edits included. Instead rely on Sync stamping each
+     * download with the modification time the server has for that file, while a
+     * local edit gets the current time. The server entry is in newServerFiles
+     * while the download is being written and in serverFiles afterwards.
+     *
+     * Uses the sync plugin's internal instance, which is not a public API, so
+     * if the shape ever changes this returns false: an unneeded history entry
+     * is better than a missing one. Only knows about the official Obsidian Sync;
+     * filesystem/third-party sync isn't observable here.
      */
-    isObsidianSyncing(): boolean {
+    isObsidianSyncDownload(file: TFile): boolean {
         try {
             const sync = (this.app as any).internalPlugins?.plugins?.sync;
             if ((sync == null) || !sync.enabled) {
                 return false;
             }
-            return !!sync.instance?.syncing;
+            const mtime = file.stat.mtime;
+            // Don't match loosely: after an upload the server entry has the time
+            // of this device's own last edit, and another edit can follow it
+            // closely. Only allow for rounding, and for filesystems that store
+            // whole seconds.
+            const matches = (entry: any) => (entry != null) && !entry.deleted &&
+                (entry.path == file.path) &&
+                ((Math.abs(entry.mtime - mtime) <= 1) ||
+                 (mtime == Math.floor(entry.mtime / 1000) * 1000));
+            const { newServerFiles, serverFiles } = sync.instance;
+            return newServerFiles.some(matches) || matches(serverFiles[file.path]);
         } catch (e) {
             return false;
         }
@@ -1154,15 +1174,18 @@ export default class EditHistory extends Plugin {
             this.statusBarItemEl.setText((numEdits + 1) + " edits");
         };
         this.registerEvent(this.app.vault.on("modify", (fileOrFolder: TAbstractFile, force: boolean = false) => {
-            // Skip capturing history while Obsidian Sync is actively syncing
-            // (unless this is a forced/manual save). A synced note write fires a
-            // modify here, which would write a new history file that Sync then
-            // has to upload (and which can conflict with the history file the
-            // originating device already synced) -- so pausing breaks that loop.
-            // The change is still captured on the device that made the edit, and
-            // that history file syncs across, so nothing is lost.
-            if (!force && this.settings.pauseDuringSync && this.isObsidianSyncing()) {
-                logDbg("Ignoring modify during Obsidian Sync", fileOrFolder.path);
+            // Skip changes Obsidian Sync just downloaded (unless this is a
+            // forced/manual save). Capturing them would write a history file that
+            // Sync then has to upload, and that can conflict with the one the
+            // originating device already synced. The device that made the change
+            // captures it, and that history file syncs across.
+            // XXX Two gaps remain. Restoring a version from Obsidian Sync's own
+            //     version history reaches every device as a download, so none
+            //     captures it. And if two devices edit the same note before
+            //     their history files sync, Sync keeps only one of the files.
+            if (!force && this.settings.skipSyncedChanges &&
+                (fileOrFolder instanceof TFile) && this.isObsidianSyncDownload(fileOrFolder)) {
+                logDbg("Ignoring change downloaded by Obsidian Sync", fileOrFolder.path);
                 return;
             }
             // Capture the path and edit time now, at enqueue time (the vault
@@ -2558,13 +2581,13 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
                 .onClick(() => applyHistoryFolder()));
 
         new Setting(containerEl)
-            .setName("Pause during Obsidian Sync")
-            .setDesc("Don't capture edit history while Obsidian Sync is actively syncing. Recommended: it avoids a slowdown where each synced note write triggers a history write that Sync then has to upload (and that can conflict across devices). The edit is still captured on the device that made it, and that history file syncs across. Manual saves are never paused. Only affects the official Obsidian Sync.")
+            .setName("Skip changes synced from other devices")
+            .setDesc("Don't save history for changes that Obsidian Sync downloads from your other devices. Recommended if the plugin is on in all your devices: the device that made the edit saves it, and its history file syncs too if Sync is set to sync all other file types, so saving it again only adds uploads and conflicts. Edits you make on this device aren't affected. Only applies to the official Obsidian Sync.")
             .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.pauseDuringSync)
+                .setValue(this.plugin.settings.skipSyncedChanges)
                 .onChange(async (value) => {
-                    logInfo("Pause during sync: " + value);
-                    this.plugin.settings.pauseDuringSync = value;
+                    logInfo("Skip synced changes: " + value);
+                    this.plugin.settings.skipSyncedChanges = value;
                     await this.plugin.saveSettings();
                 }));
 

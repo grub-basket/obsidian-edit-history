@@ -2,7 +2,7 @@
 
 This plugin saves each edit done to a note into a edit history file, the edits can later be diffed or copied.
 
-> **About this fork.** This is a maintained fork of [antoniotejada/obsidian-edit-history](https://github.com/antoniotejada/obsidian-edit-history). Upstream has been quiet since its 0.3.0 release, so this fork combines the fixes offered there as pull requests (#44, #45, #51, #52 and others) with a few additions, such as a "History folder" setting that keeps all history files in one folder inside the vault. The `main` branch is the fork; `master` mirrors upstream. To install with [BRAT](https://github.com/TfTHacker/obsidian42-brat), add `grub-basket/obsidian-edit-history`. Changes are listed under [0.3.1](#031-fork) below.
+> **About this fork.** This is a maintained fork of [antoniotejada/obsidian-edit-history](https://github.com/antoniotejada/obsidian-edit-history). Upstream has been quiet since its 0.3.0 release, so this fork combines the fixes offered there as pull requests (#44, #45, #51, #52 and others) with a few additions, such as a "History folder" setting that keeps all history files in one folder inside the vault. The `main` branch is the fork; `master` mirrors upstream. To install with [BRAT](https://github.com/TfTHacker/obsidian42-brat), add `grub-basket/obsidian-edit-history`. Changes are listed under [Versions](#versions) below.
 
 ![image](https://github.com/user-attachments/assets/e02be307-6945-46af-a8c0-02adbc48212d)
 
@@ -64,6 +64,11 @@ Each entry in the file is named after the UTC epoch in seconds at which time the
 ## Versions
 
 [Github releases](https://github.com/antoniotejada/obsidian-edit-history/releases)
+
+### 0.3.2 (fork)
+- Fixed: with Obsidian Sync on, almost none of your own edits were saved to the history. The "Pause during Obsidian Sync" option skipped every change while Sync was busy, and Sync becomes busy the moment you edit a note.
+- That option is now "Skip changes synced from other devices" (on by default). It skips only the changes Sync downloads from your other devices, which are saved on the device that made them. If you had turned the old option off, turn the new one off again.
+- Known limits: restoring a version from Obsidian Sync's own version history isn't saved to the edit history, and if two devices edit the same note at nearly the same time, Sync may keep only one device's history file.
 
 ### [0.3.1](https://github.com/grub-basket/obsidian-edit-history/releases/tag/0.3.1) (fork)
 - New "History folder" setting: keep all history files in one vault folder (mirroring the note folders) instead of next to each note. Changing it moves the existing history files without overwriting anything, and renaming the folder in the file explorer is followed. Useful for notes in shared or mounted folders.
