@@ -110,7 +110,9 @@ export interface DeviceStorage {
      * Save several things at once, all or none. Slower, but once it resolves
      * they're kept even if the device stops right after, and they can be large.
      * null to remove one
+     *
+     * @param onlyThese remove everything else that was saved like this
      */
-    saveDurable(values: Record<string, any>): Promise<void>;
+    saveDurable(values: Record<string, any>, onlyThese?: boolean): Promise<void>;
     loadDurable(key: string): Promise<any>;
 }

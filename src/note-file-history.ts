@@ -15,7 +15,7 @@ export class VaultNoteFileHistory implements NoteFileHistory {
      */
     constructor(private readonly app: App, private readonly getRootFolder: () => string) {}
 
-    private getFilepath(notePath: string): string {
+    getFilepath(notePath: string): string {
         return normalizePath(this.getRootFolder() + "/" + notePath + NOTE_FILE_EXT);
     }
 

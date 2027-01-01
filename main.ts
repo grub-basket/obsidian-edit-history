@@ -35,13 +35,14 @@ const enum DiffOp {
 }
 
 import { getEditDate, getEditFileTime, getEditIsDiff, getEditLocalDateStr } from "./src/edit-names";
-import { DeviceFiles } from "./src/device-files";
+import { EditHistoryApi } from "./src/api";
+import { DeviceFiles, EVENTS_FILENAME } from "./src/device-files";
 import { DeviceHistoryStore } from "./src/device-history-store";
 import { HistoryChain } from "./src/history-chain";
 import { DeletedFile, HistoryLimits, HistoryWriteError } from "./src/history-store";
 import { debugLevels, hookLogFunctions, logDbg, logError, logInfo, logWarn } from "./src/log";
 import { VaultNoteFileHistory } from "./src/note-file-history";
-import { findNoteFiles, NoteFile, NoteFileResult, takeBatch } from "./src/note-file-import";
+import { findNoteFiles, NOTE_FILE_EXT, NoteFile, NoteFileResult, takeBatch } from "./src/note-file-import";
 import { countFiles, describeNoteFiles } from "./src/note-file-report";
 import { DeleteWatcher, getDeviceName, isHistoryFile, moveFiles, ObsidianDeviceStorage, ObsidianVault, planFolderMoves } from "./src/obsidian-vault";
 
@@ -122,6 +123,9 @@ const DEFAULT_HISTORY_FOLDER = "Edit History";
 
 // How often to compare the history with the notes, see DeviceHistoryStore.check
 const HISTORY_CHECK_INTERVAL_MS = 60 * 1000;
+// Where a stopped plugin leaves the promise of what it still has to do, eg if
+// notes are being locked. Two at once would mix up the files of this device
+const UNLOADED_PROPERTY = "editHistoryUnloaded";
 
 // How many history files of earlier versions to go through at once. Edits wait
 // meanwhile, and what's imported at once goes in the same file
@@ -208,13 +212,57 @@ export default class EditHistory extends Plugin {
     isProcessingNoteFiles = false;
     isUnloaded = false;
 
+    readonly api: EditHistoryApi = {
+        version: 1,
+        lock: (paths, task) => this.lock(paths, task)
+    };
+
+    /**
+     * See EditHistoryApi. It all runs on the vault queue, so what happens to
+     * the files meanwhile is only looked at once it's known if they were locked
+     */
+    private lock<T>(paths: string[], task: () => Promise<T>): Promise<T> {
+        return new Promise<T>((resolve, reject) => {
+            this.runOnVaultQueue(async () => {
+                try {
+                    if (this.isUnloaded) {
+                        throw new Error("the plugin was turned off");
+                    }
+                    await this.historyStore.lockNotes(paths);
+                } catch (e) {
+                    logError("Can't take out the history to lock", paths, e);
+                    const reason = (e instanceof HistoryWriteError) ? e.reason : e;
+                    await this.takeInUnlocked(paths);
+                    reject(new Error("Edit History can't lock the history: " + ((reason instanceof Error) ? reason.message : String(reason))));
+                    return;
+                }
+                try {
+                    resolve(await task());
+                } catch (e) {
+                    reject(e);
+                }
+                await this.takeInUnlocked(paths);
+                this.updateStatusBar();
+            });
+        });
+    }
+
+    private async takeInUnlocked(paths: string[]): Promise<void> {
+        if (this.isUnloaded) {
+            // It may have been turned on again since. That one does it
+            return;
+        }
+        // It's tried again later
+        await this.historyStore.takeInUnlocked(paths).catch(e => logError("Can't take in the history of", paths, e));
+    }
+
     createHistoryStore(): DeviceHistoryStore {
         const vault = new ObsidianVault(this.app);
         const storage = new ObsidianDeviceStorage(this.app);
         const getRootFolder = () => this.editHistoryRootFolder;
         const onUnreadable = (path: string, e: unknown) => this.reportUnreadableHistory(path, e);
         return new DeviceHistoryStore(
-            new Promise((resolve) => this.app.workspace.onLayoutReady(resolve)),
+            new Promise<void>((resolve) => this.app.workspace.onLayoutReady(resolve)).then(() => (window as any)[UNLOADED_PROPERTY]),
             new DeviceFiles(vault, storage, getRootFolder, getDeviceName, onUnreadable, Date.now),
             vault,
             // Earlier versions saved the history next to each note, or in the
@@ -743,7 +791,7 @@ export default class EditHistory extends Plugin {
         // the handlers running in Obsidian's delivery order, which is the
         // correct one. Edits are human-paced so serializing across files costs
         // nothing in practice.
-        let handlerQueue: Promise<void> = Promise.resolve();
+        let handlerQueue: Promise<void> = (window as any)[UNLOADED_PROPERTY] ?? Promise.resolve();
         const enqueue = (task: () => Promise<void>): void => {
             handlerQueue = handlerQueue
                 .then(task)
@@ -867,6 +915,12 @@ export default class EditHistory extends Plugin {
             // XXX This needs to update when switching panes, etc, or set a timer
             this.statusBarItemEl.setText(numEdits + " edits");
         };
+        const applyLocks = (file: TAbstractFile) => {
+            if (file.name == EVENTS_FILENAME) {
+                enqueue(() => this.historyStore.applyLocks());
+            }
+        };
+        this.registerEvent(this.app.vault.on("modify", applyLocks));
         this.registerEvent(this.app.vault.on("modify", (fileOrFolder: TAbstractFile, force: boolean = false) => {
             // Skip changes Obsidian Sync just downloaded (unless this is a
             // forced/manual save). The device that made the change captures it,
@@ -956,8 +1010,13 @@ export default class EditHistory extends Plugin {
                 if (this.keepEditHistoryForFile(file)) {
                     this.historyStore.fileCreated(file.path);
                     enqueue(() => this.historyStore.noteCreated(file.path));
+                } else if ((file instanceof TFile) && file.name.endsWith(NOTE_FILE_EXT) && !this.isObsidianSyncDownload(file)) {
+                    this.historyStore.noteFileCreated(file.path);
                 }
+                applyLocks(file);
             }));
+            // Notes may have been locked on other devices while this was closed
+            enqueue(() => this.historyStore.applyLocks());
             this.registerInterval(window.setInterval(() => { enqueue(() => this.historyStore.check()); }, HISTORY_CHECK_INTERVAL_MS));
         });
 
@@ -1038,6 +1097,9 @@ export default class EditHistory extends Plugin {
     onunload() {
         logInfo("unload");
         this.isUnloaded = true;
+        if (this.runOnVaultQueue != undefined) {
+            (window as any)[UNLOADED_PROPERTY] = this.runOnVaultQueue(async () => {}).then(() => this.historyStore.exclusive(async () => {}));
+        }
     }
 }
 

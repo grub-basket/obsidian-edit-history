@@ -351,8 +351,18 @@ export class HistoryChain {
         return true;
     }
 
-    async toData(): Promise<ArrayBuffer> {
-        return await this.zip.generateAsync({type: "arraybuffer", compression: "DEFLATE"});
+    /**
+     * @param comment something to keep with the whole file
+     */
+    async toData(comment = ""): Promise<ArrayBuffer> {
+        return await this.zip.generateAsync({ type: "arraybuffer", compression: "DEFLATE", comment });
+    }
+
+    /**
+     * @return the comment of the file it was loaded from, empty if none
+     */
+    getComment(): string {
+        return (this.zip as any).comment ?? "";
     }
 
     /**

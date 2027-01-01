@@ -9,7 +9,7 @@ import { logError, logInfo, logWarn } from "./log";
 // for good under a number, and a new one started, so a save never has to write
 // (and sync) much
 const RECENT_FILENAME = "recent" + HISTORY_FILE_EXT;
-const EVENTS_FILENAME = "events" + HISTORY_FILE_EXT;
+export const EVENTS_FILENAME = "events" + HISTORY_FILE_EXT;
 const RECENT_LIMIT = 128 * 1024;
 // A note that takes more than this in full gets a file for itself, or it would
 // fill the recent one in a few saves
@@ -85,7 +85,7 @@ export interface ChainRef extends StoredChain {
     own: boolean;
 }
 
-function randomId(): string {
+export function randomId(): string {
     return Math.random().toString(36).slice(2, 8).padEnd(6, "0");
 }
 
@@ -386,6 +386,22 @@ export class DeviceFiles {
         const events = this.getOwnFile(EVENTS_FILENAME)?.events ?? [];
         this.device!.next = event.seq + 1;
         await this.writeEvents([...events, event]);
+    }
+
+    /**
+     * Log several events at once, all or none
+     */
+    async logAll(bodies: EventBody[]): Promise<void> {
+        if (bodies.length == 0) {
+            return;
+        }
+        const events = bodies.map(body => {
+            const event = this.getNextEvent(body);
+            this.device!.next = event.seq + 1;
+            return event;
+        });
+        logInfo("Logging history events", events);
+        await this.writeEvents([...(this.getOwnFile(EVENTS_FILENAME)?.events ?? []), ...events]);
     }
 
     /**
@@ -770,6 +786,14 @@ export class DeviceFiles {
     private async saveDurable(values: Record<string, ArrayBuffer | null>): Promise<void> {
         await this.storage.saveDurable({ ...values, [DEVICE_KEY]: this.record })
             .catch(e => logWarn("Can't keep a copy of", Object.keys(values), e));
+    }
+
+    /**
+     * Remove the copies of the files, which can have what was removed from them.
+     * One of a closed file is left if writing it failed. Throws if it can't
+     */
+    async clearCopies(): Promise<void> {
+        await this.storage.saveDurable({ [DEVICE_KEY]: this.record }, true);
     }
 
     private saveRecord() {

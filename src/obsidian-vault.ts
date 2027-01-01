@@ -106,8 +106,11 @@ export class ObsidianDeviceStorage implements DeviceStorage {
     }
 
     // Local storage is small, and saved to disk some time later
-    async saveDurable(values: Record<string, any>): Promise<void> {
+    async saveDurable(values: Record<string, any>, onlyThese = false): Promise<void> {
         await this.useDatabase("readwrite", store => {
+            if (onlyThese) {
+                store.clear();
+            }
             Object.keys(values).forEach(key => (values[key] != null) ? store.put(values[key], key) : store.delete(key));
         });
     }

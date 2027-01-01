@@ -26,11 +26,15 @@ export type EventBody = {
     { type: "delete", isGuess?: true } |
     // The note was locked, taking its history with it. captured has, for each
     // chain id, the name of the newest version that was taken: each device
-    // removes those from its own files, and keeps any it hadn't synced by then
-    { type: "lock", path: string, captured: Record<string, string> } |
+    // removes those from its own files, and keeps any it hadn't synced by then.
+    // The id goes in the locked file too
+    { type: "lock", id: string, path: string, captured: Record<string, string> } |
     // The note is there, whatever was logged before: it was unlocked, or a
-    // device saw that the logs had it wrong
-    { type: "restore" }
+    // device saw that the logs had it wrong. locks has the ids of the locks that
+    // were undone, and where each note is now: the locked file can arrive before
+    // the logs, and another device may have history of the note that neither the
+    // one that locked it nor this one knew about
+    { type: "restore", locks?: Record<string, string> }
 );
 
 /**
@@ -105,6 +109,14 @@ function knewAbout(a: LogPosition, b: LogPosition): boolean {
     return (a.device == b.device) ? (a.seq > b.seq) : (b.seq <= (a.seen[b.device] ?? 0));
 }
 
+function isLockOrRestore({ type }: HistoryEvent): boolean {
+    return (type == "lock") || (type == "restore");
+}
+
+function getUndoneLocks(event: HistoryEvent): Record<string, string> {
+    return ((event.type == "restore") ? event.locks : undefined) ?? {};
+}
+
 /**
  * Put the events of all the devices in one order, the same on every device: an
  * event always goes after the ones it knew about, and otherwise by time.
@@ -123,15 +135,21 @@ export function sortEvents(events: HistoryEvent[]): HistoryEvent[] {
     pending.forEach(log => log.sort((a, b) => a.seq - b.seq));
     const sorted: HistoryEvent[] = [];
     const next = pending.map(() => 0);
+    const locks = new Set(events.map(event => (event.type == "lock") ? event.id : ""));
+    const isReady = (event: HistoryEvent, heads: HistoryEvent[]) => !heads.some(other => (other != event) && knewAbout(event, other)) &&
+        !Object.keys(getUndoneLocks(event)).some(id => locks.has(id));
     const isEarlier = (a: HistoryEvent, b: HistoryEvent) =>
         (a.time != b.time) ? (a.time < b.time) : (a.device < b.device);
     while (sorted.length < events.length) {
         const heads = pending.map((log, i) => log[next[i]]).filter(event => event != undefined);
-        const ready = heads.filter(event => !heads.some(other => (other != event) && knewAbout(event, other)));
+        const ready = heads.filter(event => isReady(event, heads));
         // There's always one ready unless the logs are damaged
         const event = (ready.length > 0 ? ready : heads).reduce((a, b) => isEarlier(b, a) ? b : a);
         next[pending.findIndex((log, i) => log[next[i]] == event)]++;
         sorted.push(event);
+        if (event.type == "lock") {
+            locks.delete(event.id);
+        }
     }
     return sorted;
 }
@@ -148,6 +166,8 @@ export function sortEvents(events: HistoryEvent[]): HistoryEvent[] {
  * knew about everything that had happened to the note, and it was at the path
  * where the note is.
  *
+ * A note is locked until every lock is undone by a restore that knew about it.
+ *
  * This can still be wrong:
  * - If devices that hadn't heard from each other each had a note at the same
  *   path. Two new notes look just like one that both edited, and it's taken as
@@ -161,17 +181,24 @@ export function sortEvents(events: HistoryEvent[]): HistoryEvent[] {
  * disagree.
  *
  * @param events all the events, from sortEvents
+ * @param lockIds the ids of all the locks the note had since are added here
  */
-export function locateChain(start: ChainStart, events: HistoryEvent[]): ChainLocation {
+export function locateChain(start: ChainStart, events: HistoryEvent[], lockIds = new Set<string>()): ChainLocation {
     let path = start.path;
-    let locked = false;
+    const locks: (HistoryEvent & { type: "lock" })[] = [];
     // The events that affected the note, other than deletes
     const applied: HistoryEvent[] = [];
     const deletes: HistoryEvent[] = [];
 
+    // A device that thinks that a note is locked takes it for a new one when it
+    // sees it. So if one knew of a lock, or of it being undone, and the other
+    // didn't, what they take for two notes can be the same one
+    const isMixedUp = (note: string, a: LogPosition, b: LogPosition): boolean =>
+        events.some(event => isLockOrRestore(event) && (event.notes[note] != undefined) && (knewAbout(a, event) != knewAbout(b, event)));
+
     const isUnawareMatch = (event: HistoryEvent): boolean => {
         const at = (event.type == "rename") ? event.from : (event.type == "lock") ? event.path : null;
-        if (locked || (at == null) || !((event.type == "rename") ? isInside(path, at) : (path == at))) {
+        if ((locks.length > 0) || (at == null) || !((event.type == "rename") ? isInside(path, at) : (path == at))) {
             return false;
         }
         const last = applied[applied.length - 1];
@@ -182,18 +209,20 @@ export function locateChain(start: ChainStart, events: HistoryEvent[]): ChainLoc
         if (applied.some(other => (other.notes[start.note] != undefined) && knewAbout(other, event))) {
             return false;
         }
-        if (((last == undefined) || knewAbout(event, last)) && knewAboutId(event, start.note)) {
+        if (((last == undefined) || knewAbout(event, last)) && knewAboutId(event, start.note) && !isMixedUp(start.note, start, event)) {
             return false;
         }
         // If it names another note at that path, and this one was started
         // knowing about that one, then they're different notes
-        return !Object.keys(event.notes).some(id => (event.notes[id] == path) && knewAboutId(start, id));
+        return !Object.keys(event.notes).some(id => (event.notes[id] == path) && knewAboutId(start, id) && !isMixedUp(id, start, event));
     };
 
     const pending: HistoryEvent[] = [];
+    // The locks that don't count anymore
+    const undone = new Set(events.filter(event => knewAbout(start, event)).flatMap(event => Object.keys(getUndoneLocks(event))));
     for (const event of events) {
         // What was known when starting the chain is already in its path
-        if (!knewAbout(start, event)) {
+        if (!knewAbout(start, event) && !((event.type == "lock") && undone.has(event.id))) {
             if (event.type != "delete") {
                 pending.push(event);
             } else if ((event.notes[start.note] != undefined) && knewAbout(event, start)) {
@@ -204,7 +233,8 @@ export function locateChain(start: ChainStart, events: HistoryEvent[]): ChainLoc
     for (;;) {
         // Start over each time: with clocks apart, a rename can be sorted
         // before the one that gave the note the path it was renamed from
-        const i = pending.findIndex(event => (event.notes[start.note] != undefined) || isUnawareMatch(event));
+        const i = pending.findIndex(event => !((event.type == "lock") && undone.has(event.id)) && ((event.notes[start.note] != undefined) || locks.some(({ id }) => getUndoneLocks(event)[id] != undefined) ||
+            isUnawareMatch(event)));
         if (i < 0) {
             break;
         }
@@ -214,13 +244,18 @@ export function locateChain(start: ChainStart, events: HistoryEvent[]): ChainLoc
             path = movePath(at, event.from, event.to) ?? path;
         } else if (event.type == "lock") {
             path = at;
-            locked = true;
+            locks.push(event);
+            lockIds.add(event.id);
         } else if (event.type == "restore") {
-            path = at;
-            locked = false;
+            const undoes = getUndoneLocks(event);
+            Object.keys(undoes).forEach(id => undone.add(id));
+            path = event.notes[start.note] ?? locks.map(({ id }) => undoes[id]).find(to => to != undefined) ?? path;
+            const left = locks.filter(lock => (undoes[lock.id] == undefined) && !knewAbout(event, lock));
+            locks.splice(0, Infinity, ...left);
         }
         applied.push(event);
     }
+    const locked = locks.length > 0;
     const valid = locked ? [] : deletes.filter(event => (event.notes[start.note] == path) && applied.every(other => knewAbout(event, other)));
     const del = valid.find(event => !isGuess(event)) ?? valid[0];
     return { path, deletedAt: (del != undefined) ? del.time : null, ...((del != undefined) && isGuess(del) ? { isGuess: true } : {}), locked };
@@ -309,6 +344,10 @@ export class EventIndex {
     private readonly byNote = new Map<string, HistoryEvent[]>();
     // Renames and locks, by the path they're about
     private readonly byPath = new Map<string, HistoryEvent[]>();
+    // Locks and restores, by the notes they name
+    private readonly locksByNote = new Map<string, HistoryEvent[]>();
+    // Restores, by the lock they undo
+    private readonly byLock = new Map<string, HistoryEvent[]>();
     private readonly sorted: HistoryEvent[];
 
     constructor(events: HistoryEvent[]) {
@@ -323,12 +362,18 @@ export class EventIndex {
         };
         this.sorted.forEach((event, i) => {
             this.order.set(event, i);
-            Object.keys(event.notes).forEach(note => add(this.byNote, note, event));
+            Object.keys(event.notes).forEach(note => {
+                add(this.byNote, note, event);
+                if (isLockOrRestore(event)) {
+                    add(this.locksByNote, note, event);
+                }
+            });
             if (event.type == "rename") {
                 add(this.byPath, event.from, event);
             } else if (event.type == "lock") {
                 add(this.byPath, event.path, event);
             }
+            Object.keys(getUndoneLocks(event)).forEach(id => add(this.byLock, id, event));
         });
     }
 
@@ -340,12 +385,65 @@ export class EventIndex {
     }
 
     /**
+     * @param starts the ones of the chains of a note
+     * @return how many times it was locked, as far as it's known
+     */
+    countLocks(starts: ChainStart[]): number {
+        const ids = new Set<string>();
+        for (const start of starts) {
+            this.byNote.get(start.note)?.forEach(event => { if (event.type == "lock") { ids.add(event.id); } });
+            locateChain(start, this.getRelevant(start), ids);
+        }
+        return ids.size;
+    }
+
+    /**
+     * @return where a note is going only by the events, even if there's no
+     *         history of it here. null if none names it
+     */
+    locateNote(note: string): ChainLocation | null {
+        const named = this.byNote.get(note) ?? [];
+        return (named.length == 0) ? null : locateChain({ device: "", seq: 0, seen: {}, note, path: named[0].notes[note] }, named);
+    }
+
+    /**
+     * @return the ids of the notes that are at each path, going only by the
+     *         events
+     */
+    getNotesByPath(): Map<string, string[]> {
+        const notes = new Map<string, string[]>();
+        for (const note of Array.from(this.byNote.keys())) {
+            const { path, locked, deletedAt } = this.locateNote(note)!;
+            if (!locked && (deletedAt == null)) {
+                notes.set(path, (notes.get(path) ?? []).concat(note));
+            }
+        }
+        return notes;
+    }
+
+    isLockUndone(id: string): boolean {
+        return this.byLock.has(id);
+    }
+
+    /**
+     * @return true if the note was unlocked by a device that didn't know of
+     *         another lock, nor that one of it being unlocked. Then there's no
+     *         file left to undo the other lock
+     */
+    isLockOutdated(note: string): boolean {
+        const events = this.locksByNote.get(note) ?? [];
+        return events.some(lock => (lock.type == "lock") && !this.isLockUndone(lock.id) && events.some(event =>
+            (Object.keys(getUndoneLocks(event)).length > 0) && !knewAbout(event, lock) && !knewAbout(lock, event)));
+    }
+
+    /**
      * @return true if the note may have been locked or renamed without being
      *         told apart from another one: a lock at any of the paths it had,
      *         or a rename by a device that didn't have its history
      */
     isDoubtful(starts: ChainStart[]): boolean {
-        return starts.some(start => this.getRelevant(start).some(event => (event.type == "lock") ||
+        return starts.some(start => this.getRelevant(start).some(event =>
+            ((event.type == "lock") && !this.isLockUndone(event.id) && !knewAbout(start, event)) ||
             ((event.type == "rename") && (event.notes[start.note] == undefined) && !knewAbout(event, start) && !knewAbout(start, event))));
     }
 
@@ -364,6 +462,21 @@ export class EventIndex {
                 paths.add(movePath(at, event.from, event.to) ?? at);
             }
         }
+        const addEvent = (event: HistoryEvent) => {
+            relevant.add(event);
+            // To tell if the notes it names got mixed up with this one. Renames of
+            // folders can name a lot of them
+            const names = Object.keys(event.notes);
+            const mixed = (names.length < this.locksByNote.size) ? names : Array.from(this.locksByNote.keys()).filter(note => event.notes[note] != undefined);
+            mixed.forEach(note => this.locksByNote.get(note)?.forEach(other => relevant.add(other)));
+            if (event.type == "lock") {
+                this.byLock.get(event.id)?.forEach(restore => {
+                    relevant.add(restore);
+                    paths.add(getUndoneLocks(restore)[event.id]);
+                });
+            }
+        };
+        named.forEach(addEvent);
         // Note the set grows while going through it
         for (const path of paths) {
             if (paths.size > 200) {
@@ -372,7 +485,7 @@ export class EventIndex {
             }
             for (let i = path.length; i > 0; i = path.lastIndexOf("/", i - 1)) {
                 for (const event of this.byPath.get(path.slice(0, i)) ?? []) {
-                    relevant.add(event);
+                    addEvent(event);
                     if (event.type == "rename") {
                         paths.add(event.to + path.slice(i));
                     }

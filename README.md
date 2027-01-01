@@ -55,7 +55,7 @@ A device folder has these files:
 - `recent.edth`: the latest edits of all notes. Once it's over 128 KB it's closed, and a new one is started
 - `1.edth`, `2.edth`...: closed files. Small ones are combined into larger ones
 - `note-1.edth`...: large notes get their own files
-- `events.edth`: which notes were renamed or deleted, and when
+- `events.edth`: which notes were renamed, deleted, locked or unlocked, and when
 
 Each device also keeps a copy of its `recent.edth` and `events.edth` outside the vault, in the app's own data, to repair them if it stops while saving.
 
@@ -69,6 +69,23 @@ While there are any, the settings have a "History from earlier versions" section
 - Remove checks them again and, after asking, deletes the ones that are fully imported. They go to the trash, or wherever Obsidian is set to put deleted files. Update the plugin on all your devices and let the import sync before doing this.
 
 Files that are damaged, even in part, or whose note isn't in the vault are listed and left alone. So are the ones of notes that another device renamed or deleted, until that syncs. If one is still skipped after that, import on the other device. Edits over the limits in the settings aren't imported, and go away with the .edtz file when it's removed.
+
+### Encrypted notes
+
+A plugin that encrypts notes has to ask this one first, or their history stays readable. The plugin has to support it, see [src/api.ts](src/api.ts). When it does:
+
+- The history of the note goes into an .edtz file next to it, which is encrypted with the note, and is removed from the history files of that device.
+- Your other devices remove it from theirs once the history files sync and Obsidian is open there. Until then it can still be read on them.
+- Edits that hadn't synced when the note was locked are kept, unencrypted, in the history files of the device where they were made. They're hidden while the note is locked, and shown again when it's unlocked.
+- When the note is unlocked its history comes back with the .edtz file. It's shown from there, and moved back to the history files once Obsidian has been open for about half an hour. Then the .edtz file is deleted.
+
+What isn't covered:
+
+- The names and folders of notes stay readable in the history files.
+- Folders of devices you don't use anymore, including the one this device had before reinstalling Obsidian. Only the device that made them removes history from them.
+- Originals left in the old folder after changing the "History folder" setting, if they couldn't be moved. You're told when that happens: delete them yourself.
+- A device that goes offline for more than half an hour right while another one encrypts a note, with Obsidian open. It can take the history for that of an unlocked note and keep it. Encrypting the note again removes it.
+- Copies made before: versions kept by Obsidian Sync, the File Recovery core plugin, and backups.
 
 ### Format
 
@@ -89,6 +106,7 @@ Each entry in the file is in a folder per note, and named after the UTC epoch in
 - Changed: with "History folder" empty, history now goes to "Edit History" instead of next to each note. Existing .edtz files stay where they are and are still shown.
 - Changed: the history of a deleted note is hidden at once and erased after 7 days (or once no other file has its old name), instead of erased at once. It comes back if the note does. If no device saw the note being deleted, its history is only hidden. An .edtz file is still deleted at once with its note, but once imported its history is kept those 7 days too.
 - Added: buttons in the settings to import the .edtz files of earlier versions, check them, and remove the ones imported.
+- Added: plugins that encrypt notes can have the history encrypted with each note.
 - Fixed: an edit in the same second as the previous one wasn't saved.
 
 ### 0.3.2 (fork)
