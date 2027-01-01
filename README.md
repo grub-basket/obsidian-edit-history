@@ -109,6 +109,11 @@ Each entry in the file is in a folder per note, and named after the UTC epoch in
 - Added: plugins that encrypt notes can have the history encrypted with each note.
 - Fixed: an edit in the same second as the previous one wasn't saved.
 
+### 0.3.3 (fork)
+- Fixed: replacing an emoji with a similar one (eg 😀 with 😁) stopped the history of that note. That save and the ones after it weren't stored.
+- Fixed: using "Save current edit in the edit history" after replacing a note with an older copy of the file could make older versions show the wrong text. The older copy is now stored as the newest version.
+- Known limit: a note replaced with an older copy isn't saved automatically until its next edit. Use the command to save it at once.
+
 ### 0.3.2 (fork)
 - Fixed: with Obsidian Sync on, almost none of your own edits were saved to the history. The "Pause during Obsidian Sync" option skipped every change while Sync was busy, and Sync becomes busy the moment you edit a note.
 - That option is now "Skip changes synced from other devices" (on by default). It skips only the changes Sync downloads from your other devices, which are saved on the device that made them. If you had turned the old option off, turn the new one off again.
