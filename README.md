@@ -101,12 +101,12 @@ Each entry in the file is in a folder per note, and named after the UTC epoch in
 
 [Github releases](https://github.com/antoniotejada/obsidian-edit-history/releases)
 
-### Unreleased
+### 0.4.0 (fork)
 - Changed: history is now saved in a few files per device, in the history folder, instead of one file per note. Two devices never write the same file, so no history is lost to sync conflicts, and there are far fewer files to sync. Update the plugin on all your devices: older versions don't show the new history.
 - Changed: with "History folder" empty, history now goes to "Edit History" instead of next to each note. Existing .edtz files stay where they are and are still shown.
 - Changed: the history of a deleted note is hidden at once and erased after 7 days (or once no other file has its old name), instead of erased at once. It comes back if the note does. If no device saw the note being deleted, its history is only hidden. An .edtz file is still deleted at once with its note, but once imported its history is kept those 7 days too.
 - Added: buttons in the settings to import the .edtz files of earlier versions, check them, and remove the ones imported.
-- Added: plugins that encrypt notes can have the history encrypted with each note.
+- Added: plugins that encrypt notes can have the history encrypted with each note. [Stashpad](https://github.com/grub-basket/SP) does from version 0.736.0: update it on all your devices before this plugin.
 - Fixed: an edit in the same second as the previous one wasn't saved.
 
 ### 0.3.3 (fork)
