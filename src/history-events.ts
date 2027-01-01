@@ -226,6 +226,79 @@ export function locateChain(start: ChainStart, events: HistoryEvent[]): ChainLoc
     return { path, deletedAt: (del != undefined) ? del.time : null, ...((del != undefined) && isGuess(del) ? { isGuess: true } : {}), locked };
 }
 
+export type MovedFile = { mtime: number, size: number };
+
+/**
+ * Logs can sync before what they're about. Then a file kept with a note, at the
+ * path of that note, can still be the one of a note that another device renamed
+ * or deleted, even if there's a new note there.
+ *
+ * @param path the path of the note
+ * @param events all the events, from sortEvents
+ * @param device the id of this device, whose own changes are already done
+ * @param getFile returns the file kept with the note at a path, null if it or
+ *        the note isn't there
+ * @return true if it seems so. When it can't be told it's true too, eg if the
+ *         note that was there before had no such file. That device can tell
+ */
+export function isMovePending(path: string, events: HistoryEvent[], device: string | null, getFile: (path: string) => MovedFile | null,
+    visited: string[] = []): boolean {
+    const file = getFile(path);
+    if ((file == null) || visited.includes(path)) {
+        // Notes that swapped names look the same before and after
+        return true;
+    }
+    return events.some((event, i) => {
+        if ((event.device == device) || (event.time <= file.mtime)) {
+            return false;
+        }
+        const to = (event.type == "rename") ? movePath(path, event.from, event.to) : null;
+        if ((to == null) && !((event.type == "delete") && isNamed(path, event))) {
+            return false;
+        }
+        const current = followMove(path, to, events.slice(i + 1), device);
+        if (current == path) {
+            return false;
+        }
+        // If there's one where it went, and it's the right one, it's done. The
+        // new one can sync before the old one goes away
+        const moved = (current == null) ? null : getFile(current);
+        return (current == null) || (moved == null) || ((moved.mtime == file.mtime) && (moved.size == file.size)) ||
+            isMovePending(current, events, device, getFile, [...visited, path]);
+    });
+}
+
+function isNamed(path: string, event: HistoryEvent): boolean {
+    return Object.values(event.notes).includes(path);
+}
+
+/**
+ * @param path where a note was
+ * @param to where another device moved it, null if it deleted it
+ * @param events what came next
+ * @return where it is for the other device, null if deleted. The same path if
+ *         it's back, or if this device has moved another one there
+ */
+function followMove(path: string, to: string | null, events: HistoryEvent[], device: string | null): string | null {
+    let current = to;
+    for (const event of events) {
+        if (event.type == "rename") {
+            current = (current == null) ? null : (movePath(current, event.from, event.to) ?? current);
+            if ((event.device == device) && (movePath(path, event.to, event.from) != null)) {
+                return path;
+            }
+        } else if ((event.type == "restore") && isNamed(path, event)) {
+            return path;
+        } else if ((event.type == "delete") && (current != null) && isNamed(current, event)) {
+            current = null;
+        }
+        if (current == path) {
+            return path;
+        }
+    }
+    return current;
+}
+
 /**
  * Locates chains without going through all the events for each one, there can
  * be thousands of both.

@@ -76,10 +76,18 @@ export class HistoryChain {
         return new HistoryChain(new JSZip());
     }
 
-    static async load(data: ArrayBuffer): Promise<HistoryChain> {
+    /**
+     * @param isStrict refuse anything damaged or unknown, rather than reading
+     *        what's possible
+     */
+    static async load(data: ArrayBuffer, isStrict = false): Promise<HistoryChain> {
         // XXX Review perf notes at https://stuk.github.io/jszip/documentation/limitations.html
         const zip = new JSZip();
-        await zip.loadAsync(data);
+        await zip.loadAsync(data, { checkCRC32: isStrict });
+        const unknown = Object.keys(zip.files).filter(filename => !isValidEditFilename(filename));
+        if (isStrict && (unknown.length > 0)) {
+            throw new Error("Unknown entries in the history: " + unknown.join(", "));
+        }
         return new HistoryChain(zip);
     }
 

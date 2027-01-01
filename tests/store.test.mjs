@@ -3,8 +3,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { loadModules } from "./load-modules.mjs";
 
-const { DeviceFiles, DeviceHistoryStore, HistoryChain, HistoryFile, HistoryWriteError, locateChain, sortEvents, JSZip } =
-    await loadModules("device-files", "device-history-store", "history-chain", "history-file", "history-store", "history-events");
+const { DeviceFiles, DeviceHistoryStore, HistoryChain, HistoryFile, HistoryWriteError, isMovePending, locateChain, sortEvents, JSZip,
+    findNoteFiles, takeBatch, describeNoteFiles } =
+    await loadModules("device-files", "device-history-store", "history-chain", "history-file", "history-store", "history-events",
+        "note-file-import", "note-file-report");
 
 // The device ids are random, make failures repeat
 let randomSeed = 3;
@@ -39,6 +41,8 @@ class FakeVault {
         this.files.set(path, { path, stat: { ctime: 0, mtime, size: bytes.byteLength }, data: bytes });
     }
     async remove(path) { assert.ok(this.files.delete(path)); }
+    trashed = [];
+    async trash(path) { this.trashed.push(path); await this.remove(path); }
 }
 
 // A device with its vault, doing what the plugin does on each vault event
@@ -1422,6 +1426,546 @@ test("a rename that had to wait isn't taken as one of its folder if that was del
     await mac.wait(20 * MINUTE);
     assert.deepEqual(await mac.texts("g/a.md"), [text("a")]);
     assert.deepEqual(await mac.texts("g/b.md"), [text("other b")]);
+});
+
+// As the plugin does, returns what's told of each file by its path
+async function processNoteFiles(device, action, { limits = NO_LIMITS, size = Infinity } = {}) {
+    const results = new Map();
+    while (true) {
+        const files = findNoteFiles(device.vault.getFiles(), "History", path => device.vault.files.has(path));
+        const batch = takeBatch(files.filter(({ path }) => !results.has(path)), size, Infinity);
+        if (batch.length == 0) { return Object.fromEntries(results); }
+        for (const result of await device.store.processNoteFiles(batch, action, limits, results.size == 0, () => {})) { results.set(result.path, result); }
+    }
+}
+const states = async (...args) => Object.fromEntries(Object.entries(await processNoteFiles(...args)).map(([path, { state }]) => [path, state]));
+
+// The history file of an earlier version, with a version per minute
+async function putNoteFile(device, path, texts, start = device.clock.now - DAY) {
+    const chain = await HistoryChain.fromVersions(texts.map((text, i) => ({ time: start + i * MINUTE, text })));
+    device.vault.put(path, await chain.toData());
+    return chain;
+}
+
+test("old files are only removed once all they have is imported", async () => {
+    const [mac] = setup("Mac");
+    const notes = { "a.md": "a.md.edtz", "f/b.md": "f/b.md.edtz", "f/c.md": "History/f/c.md.edtz" };
+    for (const [path, file] of Object.entries(notes)) {
+        await putNoteFile(mac, file, [text(path), "", text(path) + "2"]);
+        mac.vault.put(path, text(path) + "2");
+    }
+    await putNoteFile(mac, "gone.md.edtz", ["x"]);
+    mac.vault.put("bad.md", "bad");
+    mac.vault.put("bad.md.edtz", "not a zip");
+    // One of its versions can't be read
+    mac.vault.put("half.md", "half");
+    const zip = await JSZip.loadAsync(await (await HistoryChain.fromVersions([1, 2, 3].map(i => ({ time: mac.clock.now - DAY + i * 1000, text: noise(1, 500) + i })))).toData());
+    zip.remove(Object.keys(zip.files).find(filename => filename.endsWith("$")));
+    mac.vault.put("half.md.edtz", await zip.generateAsync({ type: "arraybuffer" }));
+    mac.vault.put("empty.md", "empty");
+    mac.vault.put("empty.md.edtz", await new JSZip().generateAsync({ type: "arraybuffer" }));
+    const left = { "gone.md.edtz": "noNote", "empty.md.edtz": "unreadable", "bad.md.edtz": "unreadable", "half.md.edtz": "unreadable" };
+    const all = state => ({ ...Object.fromEntries(Object.values(notes).map(file => [file, state])), ...left });
+    for (const action of ["check", "remove"]) { assert.deepEqual(await states(mac, action), all("pending")); }
+    assert.deepEqual(mac.historyPaths(), []);
+    assert.deepEqual(await states(mac, "import", { size: 1 }), all("imported"));
+    mac.restart();
+    const written = mac.vault.bytesWritten;
+    assert.deepEqual(await states(mac, "import"), all("imported"));
+    assert.equal(mac.vault.bytesWritten, written);
+    assert.deepEqual(mac.vault.trashed, []);
+    assert.deepEqual(await states(mac, "remove"), all("removed"));
+    assert.deepEqual(mac.vault.trashed.sort(), Object.values(notes).sort());
+    assert.deepEqual(await states(mac, "check"), left);
+    for (const path of Object.keys(notes)) { assert.deepEqual(await mac.texts(path), [text(path), "", text(path) + "2"]); }
+    // From here it's like any other history
+    await mac.save("a.md", "new");
+    await mac.rename("a.md", "z.md");
+    assert.deepEqual(await mac.texts("z.md"), [text("a.md"), "", text("a.md") + "2", "new"]);
+    await mac.remove("z.md");
+    await mac.wait(6 * DAY);
+    assert.ok(await mac.holds(text("a.md")));
+    await mac.wait(2 * DAY);
+    assert.ok(!await mac.holds(text("a.md")));
+});
+
+test("only what's missing is imported, and an old file that changed isn't removed", async () => {
+    const [mac] = setup("Mac");
+    await mac.save("a.md", "saved");
+    const start = mac.clock.now - DAY;
+    await putNoteFile(mac, "a.md.edtz", ["one", "two"], start);
+    assert.deepEqual(await states(mac, "import"), { "a.md.edtz": "imported" });
+    // Synced from a device with an earlier version
+    await putNoteFile(mac, "a.md.edtz", ["one", "two", "one"], start);
+    assert.deepEqual(await states(mac, "remove"), { "a.md.edtz": "pending" });
+    assert.deepEqual(mac.vault.trashed, []);
+    assert.deepEqual(await states(mac, "import"), { "a.md.edtz": "imported" });
+    assert.deepEqual(await states(mac, "remove"), { "a.md.edtz": "removed" });
+    assert.deepEqual(await mac.texts("a.md"), ["one", "two", "one", "saved"]);
+    const chains = mac.files.getChains();
+    assert.equal(chains.reduce((sum, { chain }) => sum + chain.getEditFilenames().length, 0), 4);
+    assert.equal(new Set(chains.map(({ start }) => start.note)).size, 1);
+});
+
+test("old files aren't removed if what was imported is lost or damaged", async () => {
+    for (const [isDamaged, restarts] of [[false, false], [false, true], [true, false], [true, true]]) {
+        const [mac] = setup("Mac");
+        await putNoteFile(mac, "a.md.edtz", [noise(1, 500), noise(2, 500)]);
+        mac.vault.put("a.md", noise(2, 500));
+        assert.deepEqual(await states(mac, "import"), { "a.md.edtz": "imported" });
+        const path = mac.historyPaths().find(path => path.endsWith("/1.edth"));
+        if (isDamaged) {
+            // With the same size and time
+            const { data, stat } = mac.vault.files.get(path);
+            const bytes = new Uint8Array(data.slice(0));
+            bytes.fill(0, 100, 200);
+            mac.vault.put(path, bytes.buffer, stat.mtime);
+        } else {
+            mac.vault.files.delete(path);
+        }
+        if (restarts) { mac.restart(); }
+        const result = await states(mac, "remove").catch(e => e.message);
+        if (isDamaged && !restarts) {
+            // It was still in memory, and was saved again before removing
+            assert.deepEqual(result, { "a.md.edtz": "removed" });
+            mac.restart();
+            assert.deepEqual(await mac.texts("a.md"), [noise(1, 500), noise(2, 500)]);
+            continue;
+        }
+        // Either it isn't there, or it can't tell yet
+        assert.ok((result["a.md.edtz"] == "pending") || /try again|Can't read/.test(result), JSON.stringify(result));
+        assert.deepEqual(mac.vault.trashed, []);
+    }
+});
+
+test("an old file that can't be removed doesn't stop the rest", async () => {
+    const [mac] = setup("Mac");
+    for (const name of ["a.md", "b.md", "c.md"]) {
+        await putNoteFile(mac, name + ".edtz", [text(name)]);
+        mac.vault.put(name, text(name));
+    }
+    await states(mac, "import");
+    const { trash } = mac.vault;
+    mac.vault.trash = async path => { if (path == "b.md.edtz") { throw new Error("EBUSY"); } await trash.call(mac.vault, path); };
+    assert.deepEqual(await states(mac, "remove"), { "a.md.edtz": "removed", "b.md.edtz": "notRemoved", "c.md.edtz": "removed" });
+    mac.vault.trash = trash;
+    assert.deepEqual(await states(mac, "remove"), { "b.md.edtz": "removed" });
+});
+
+test("old versions over the limits aren't imported, and it's told", async () => {
+    const [mac] = setup("Mac");
+    await putNoteFile(mac, "a.md.edtz", ["1", "2", "3", "4", "5"]);
+    mac.vault.put("a.md", "5");
+    const limits = { ...NO_LIMITS, maxEdits: 3 };
+    const expected = state => ({ "a.md.edtz": { path: "a.md.edtz", state, versions: 5, overLimits: 2 } });
+    assert.deepEqual(await processNoteFiles(mac, "check", { limits }), expected("pending"));
+    assert.deepEqual(await processNoteFiles(mac, "import", { limits }), expected("imported"));
+    assert.ok(describeNoteFiles(Object.values(expected("imported")), null).some(message => message.startsWith("2 older edits are over the limits")));
+    assert.deepEqual(await processNoteFiles(mac, "remove", { limits }), expected("removed"));
+    assert.ok(describeNoteFiles(Object.values(expected("removed")), null).some(message => /^2 older edits were .* went away/.test(message)));
+    assert.deepEqual(await mac.texts("a.md"), ["3", "4", "5"]);
+    // Nothing to import at all
+    const [result] = Object.values(expected("imported"));
+    assert.match(describeNoteFiles([{ ...result, overLimits: 5 }], null).join(" "), /^1 file with nothing to import.* 5 older edits are/);
+});
+
+test("a write that fails while importing loses nothing", async () => {
+    const [mac] = setup("Mac");
+    await mac.save("b.md", "b");
+    await putNoteFile(mac, "a.md.edtz", ["1", "2"]);
+    mac.vault.put("a.md", "2");
+    mac.vault.failWrites = true;
+    await assert.rejects(states(mac, "import"), HistoryWriteError);
+    mac.vault.failWrites = false;
+    assert.deepEqual(await states(mac, "remove"), { "a.md.edtz": "pending" });
+    assert.deepEqual(await states(mac, "import"), { "a.md.edtz": "imported" });
+    mac.restart();
+    assert.deepEqual(await states(mac, "remove"), { "a.md.edtz": "removed" });
+    assert.deepEqual(await mac.texts("a.md"), ["1", "2"]);
+    assert.deepEqual(await mac.texts("b.md"), ["b"]);
+});
+
+test("history imported on two devices is shown once, and kept whatever happens to the note", async () => {
+    for (const isEditedOnMac of [true, false]) {
+        const [mac, phone] = setup("Mac", "iPhone");
+        const devices = [mac, phone];
+        const syncHistory = async () => { await sync(mac, phone, { notes: false }); await sync(phone, mac, { notes: false }); };
+        await putNoteFile(mac, "a.md.edtz", [text("a"), text("a") + "2"]);
+        mac.vault.put("a.md", text("a") + "2");
+        await sync(mac, phone);
+        for (const device of devices) { assert.deepEqual(await states(device, "import"), { "a.md.edtz": "imported" }); }
+        // The note has a different id in each. One is edited before they sync
+        const [editor, other] = isEditedOnMac ? devices : [phone, mac];
+        await editor.save("a.md", text("a") + "3");
+        const { data, stat } = editor.vault.files.get("a.md");
+        other.vault.put("a.md", data, stat.mtime);
+        await syncHistory();
+        const versions = [text("a"), text("a") + "2", text("a") + "3"];
+        for (const device of devices) {
+            await device.wait(MINUTE);
+            assert.deepEqual(await device.texts("a.md"), versions);
+            assert.equal(await device.store.countVersions("a.md"), 3);
+            assert.deepEqual(await states(device, "remove"), { "a.md.edtz": "removed" });
+        }
+        // Edited on one while the other one deletes it, and the edit wins
+        await editor.save("a.md", text("a") + "4");
+        await other.remove("a.md");
+        await other.wait(20 * MINUTE);
+        await sync(other, editor, { notes: false });
+        for (let i = 0; i < 3; i++) {
+            await sync(editor, other);
+            await sync(other, editor, { notes: false });
+            for (const device of devices) { await device.wait(20 * MINUTE); }
+        }
+        await editor.rename("a.md", "b.md");
+        await sync(editor, other);
+        for (let i = 0; i < 3; i++) {
+            for (const device of devices) { await device.wait(10 * DAY); }
+            await syncHistory();
+        }
+        for (const device of devices) { assert.deepEqual(await device.texts("b.md"), [...versions, text("a") + "4"]); }
+    }
+});
+
+test("a note that can't be read doesn't stop the import of the rest", async () => {
+    const [mac] = setup("Mac");
+    for (const name of ["a.md", "b.md", "c.md"]) {
+        await putNoteFile(mac, name + ".edtz", [text(name)]);
+        mac.vault.put(name, text(name));
+    }
+    const { read } = mac.vault;
+    mac.vault.read = async path => { if (path == "b.md") { throw new Error("EPERM"); } return await read.call(mac.vault, path); };
+    assert.deepEqual(await states(mac, "import"), { "a.md.edtz": "imported", "b.md.edtz": "noteUnreadable", "c.md.edtz": "imported" });
+    assert.deepEqual(await states(mac, "remove"), { "a.md.edtz": "removed", "b.md.edtz": "pending", "c.md.edtz": "removed" });
+    mac.vault.read = read;
+    assert.deepEqual(await states(mac, "import"), { "b.md.edtz": "imported" });
+});
+
+test("old history isn't imported for the wrong note if the files of a device aren't all there", async () => {
+    for (const [fault, filename] of ["unreadable", "damaged", "half synced", "missing"].flatMap(fault => [[fault, "events.edth"], [fault, "recent.edth"]])) {
+        for (const checks of [0, 1, 5]) {
+            const [mac, phone] = setup("Mac", "iPhone");
+            await phone.save("a.md", text("first"));
+            await phone.rename("a.md", "b.md");
+            await phone.wait(20 * MINUTE);
+            await phone.save("a.md", text("second"));
+            await sync(phone, mac);
+            await mac.wait(MINUTE);
+            await putNoteFile(mac, "a.md.edtz", [text("old second")]);
+            const path = mac.historyPaths().find(path => path.startsWith("History/iPhone") && path.endsWith("/" + filename));
+            const { read } = mac.vault, { data, stat } = mac.vault.files.get(path);
+            if (fault == "unreadable") {
+                mac.vault.read = async p => { if (p == path) { throw new Error("EBUSY"); } return await read.call(mac.vault, p); };
+            } else if (fault == "missing") {
+                mac.vault.files.delete(path);
+            } else {
+                mac.vault.put(path, data.slice(0, 50), (fault == "damaged") ? stat.mtime : mac.clock.now + 1000);
+            }
+            // However many times it's tried, and the plugin checks in between
+            for (const action of ["import", "remove", "import"]) {
+                for (let i = 0; i < checks; i++) { await mac.store.check(); }
+                await assert.rejects(states(mac, action), /Can't read|damaged|synced/);
+            }
+            if (checks == 5) {
+                mac.restart();
+                if (fault != "unreadable") { await assert.rejects(states(mac, "import"), /damaged|synced/); }
+            }
+            assert.deepEqual(mac.vault.trashed, []);
+            mac.vault.read = read;
+            mac.vault.put(path, data, mac.clock.now + 2000);
+            assert.deepEqual(await states(mac, "import"), { "a.md.edtz": "imported" });
+            assert.deepEqual(await mac.texts("a.md"), [text("old second"), text("second")]);
+            assert.deepEqual(await mac.texts("b.md"), [text("first")]);
+        }
+    }
+});
+
+test("old history isn't imported for the wrong note if a rename hasn't synced", async () => {
+    for (const isFolder of [false, true]) {
+        const [mac, phone] = setup("Mac", "iPhone");
+        const [from, to] = isFolder ? ["f/a.md", "g/a.md"] : ["a.md", "m.md"];
+        mac.vault.put(from, text("old 2"));
+        await putNoteFile(mac, from + ".edtz", [text("old 1"), text("old 2")]);
+        await sync(mac, phone);
+        await phone.save(from, text("old 3"));
+        await sync(phone, mac);
+        await mac.wait(MINUTE);
+        const { data, stat } = phone.vault.files.get(from + ".edtz");
+        await (isFolder ? phone.rename("f", "g") : phone.rename(from, to));
+        phone.vault.files.delete(from + ".edtz");
+        phone.vault.put(to + ".edtz", data, stat.mtime);
+        await phone.wait(MINUTE);
+        await phone.save(from, text("new"));
+        // The history arrives before the notes
+        await sync(phone, mac, { notes: false });
+        assert.deepEqual(await states(mac, "import"), { [from + ".edtz"]: "noteMoving" });
+        await sync(phone, mac);
+        mac.vault.files.delete(from + ".edtz");
+        mac.vault.put(to + ".edtz", data, stat.mtime);
+        await mac.wait(20 * MINUTE);
+        assert.deepEqual(await states(mac, "import"), { [to + ".edtz"]: "imported" });
+        await sync(mac, phone, { notes: false });
+        for (const device of [mac, phone]) {
+            assert.deepEqual(await device.texts(from), [text("new")]);
+            assert.deepEqual(await device.texts(to), [text("old 1"), text("old 2"), text("old 3")]);
+        }
+    }
+});
+
+test("old history isn't imported for a new note if the other one was renamed or deleted", async () => {
+    for (const isDeleted of [false, true]) {
+        for (const isNamedLater of [false, true]) {
+            const [mac, phone] = setup("Mac", "iPhone");
+            await mac.save("a.md", noise(1, 300));
+            await putNoteFile(mac, "a.md.edtz", [text("older"), noise(1, 300)]);
+            await sync(mac, phone);
+            await phone.wait(MINUTE);
+            await (isDeleted ? phone.remove("a.md") : phone.rename("a.md", "b.md"));
+            phone.vault.files.delete("a.md.edtz");
+            await phone.wait(MINUTE);
+            // As Obsidian creates notes
+            if (isNamedLater) {
+                await phone.save("Untitled.md", "");
+                await phone.rename("Untitled.md", "a.md");
+            }
+            await phone.save("a.md", noise(2, 300));
+            await sync(phone, mac, { notes: false });
+            assert.deepEqual(await states(mac, "import"), { "a.md.edtz": "noteMoving" });
+            assert.ok(!(await mac.holds(text("older"))));
+        }
+    }
+});
+
+test("renames and deletes that haven't synced are told from older ones", () => {
+    const at = (seq, time, body, device = "phone") => ({ device, seq, time, seen: {}, notes: {}, ...body });
+    const rename = (seq, time, from, to, device) => at(seq, time, { type: "rename", from, to }, device);
+    const check = (path, files, ...events) => isMovePending(path, sortEvents(events), "mac",
+        path => (files[path] == undefined) ? null : { mtime: files[path], size: path.charCodeAt(0) });
+    const remove = at(1, 20, { type: "delete", notes: { "phone-1": "a.md" } });
+    assert.ok(check("a.md", { "a.md": 10 }, rename(1, 20, "a.md", "b.md")));
+    assert.ok(check("a.md", { "a.md": 10 }, rename(1, 20, "a.md", "b.md"), rename(2, 30, "b.md", "c.md")));
+    assert.ok(check("f/a.md", { "f/a.md": 10 }, rename(1, 20, "f", "g")));
+    assert.ok(check("a.md", { "a.md": 10 }, remove));
+    // c.md took the place of a.md there, and nothing was moved here yet
+    const replaced = [rename(1, 20, "a.md", "b.md"), rename(2, 30, "c.md", "a.md")];
+    for (const path of ["a.md", "c.md"]) { assert.ok(check(path, { "a.md": 10, "c.md": 10 }, ...replaced)); }
+    // Now it was, and there may be a new c.md
+    for (const path of ["a.md", "b.md", "c.md"]) { assert.ok(!check(path, { "a.md": 10, "b.md": 10, "c.md": 40 }, ...replaced)); }
+    // The place of b.md was free because that one had been renamed too
+    const shifted = [rename(1, 20, "b.md", "c.md"), rename(2, 30, "a.md", "b.md")];
+    for (const path of ["a.md", "b.md"]) { assert.ok(check(path, { "a.md": 10, "b.md": 10 }, ...shifted)); }
+    for (const path of ["b.md", "c.md"]) { assert.ok(!check(path, { "b.md": 10, "c.md": 10 }, ...shifted)); }
+    // That one left later too
+    assert.ok(check("a.md", { "a.md": 10, "b.md": 10 }, ...replaced, rename(3, 40, "a.md", "d.md")));
+    assert.ok(!check("d.md", { "b.md": 10, "d.md": 10 }, ...replaced, rename(3, 40, "a.md", "d.md")));
+    // Swapped, which can't be told
+    assert.ok(check("a.md", { "a.md": 10, "b.md": 10 }, rename(1, 20, "a.md", "t.md"), rename(2, 21, "b.md", "a.md"), rename(3, 22, "t.md", "b.md")));
+    // Done here, newer notes, renamed back, restored, another one moved there here, or another note
+    assert.ok(!check("a.md", { "a.md": 10 }, rename(1, 20, "a.md", "b.md", "mac")));
+    assert.ok(!check("a.md", { "a.md": 25 }, rename(1, 20, "a.md", "b.md")));
+    assert.ok(!check("a.md", { "a.md": 25 }, remove));
+    assert.ok(!check("a.md", { "a.md": 10 }, rename(1, 20, "a.md", "b.md"), rename(2, 30, "b.md", "a.md")));
+    assert.ok(!check("a.md", { "a.md": 10 }, remove, at(2, 30, { type: "restore", notes: { "phone-1": "a.md" } })));
+    assert.ok(!check("a.md", { "a.md": 10 }, remove, rename(1, 30, "c.md", "a.md", "mac")));
+    assert.ok(!check("ab.md", { "ab.md": 10 }, rename(1, 20, "a.md", "b.md"), rename(2, 20, "a", "b")));
+});
+
+test("old history isn't imported while a renamed note has only synced in part", async () => {
+    const start = async () => {
+        const [mac, phone] = setup("Mac", "iPhone");
+        await mac.save("a.md", noise(1, 300));
+        await putNoteFile(mac, "a.md.edtz", [text("older a"), noise(1, 300)]);
+        mac.vault.put("c.md", noise(2, 300));
+        await putNoteFile(mac, "c.md.edtz", [text("older c"), noise(2, 300)]);
+        await sync(mac, phone);
+        await phone.wait(MINUTE);
+        return [mac, phone];
+    };
+    const rename = async (phone, from, to) => {
+        const { data, stat } = phone.vault.files.get(from + ".edtz");
+        phone.vault.files.delete(from + ".edtz");
+        await phone.rename(from, to);
+        phone.vault.put(to + ".edtz", data, stat.mtime);
+    };
+    for (const isNewNote of [true, false]) {
+        const [mac, phone] = await start();
+        await rename(phone, "a.md", "m.md");
+        await (isNewNote ? phone.save("a.md", noise(3, 300)) : rename(phone, "c.md", "a.md"));
+        if (isNewNote) {
+            // Everything is there, but the old file wasn't removed yet
+            const { data, stat } = mac.vault.files.get("a.md.edtz");
+            await sync(phone, mac);
+            mac.vault.put("a.md.edtz", data, stat.mtime);
+        } else {
+            // The notes didn't change yet
+            await sync(phone, mac, { notes: false });
+            mac.vault.files.delete("c.md.edtz");
+            for (const path of ["a.md.edtz", "m.md.edtz"]) {
+                const { data, stat } = phone.vault.files.get(path);
+                mac.vault.put(path, data, stat.mtime);
+            }
+        }
+        assert.equal((await states(mac, "import"))["a.md.edtz"], "noteMoving");
+        await sync(phone, mac);
+        await mac.wait(20 * MINUTE);
+        await states(mac, "import");
+        assert.deepEqual(await mac.texts("m.md"), [text("older a"), noise(1, 300)]);
+        assert.deepEqual(await mac.texts("a.md"), isNewNote ? [noise(3, 300)] : [text("older c"), noise(2, 300)]);
+    }
+});
+
+test("old files of other notes aren't imported for a new one, and the device that changed it can import the rest", async () => {
+    // b.md is deleted, and a.md takes its place
+    const [mac, phone] = setup("Mac", "iPhone");
+    for (const [i, path] of ["a.md", "b.md"].entries()) {
+        await mac.save(path, noise(i + 1, 300));
+        await putNoteFile(mac, path + ".edtz", [text("older " + path), noise(i + 1, 300)]);
+    }
+    await sync(mac, phone);
+    await phone.wait(MINUTE);
+    await phone.remove("b.md");
+    phone.vault.files.delete("b.md.edtz");
+    await phone.wait(20 * MINUTE);
+    const { data, stat } = phone.vault.files.get("a.md.edtz");
+    await phone.rename("a.md", "b.md");
+    phone.vault.files.delete("a.md.edtz");
+    phone.vault.put("b.md.edtz", data, stat.mtime);
+    // Everything arrives but the old files
+    const old = ["a.md.edtz", "b.md.edtz"].map(path => [path, mac.vault.files.get(path)]);
+    await sync(phone, mac);
+    for (const [path, { data, stat }] of old) { mac.vault.put(path, data, stat.mtime); }
+    assert.deepEqual(await states(mac, "import"), { "a.md.edtz": "noNote", "b.md.edtz": "noteMoving" });
+    assert.ok(!(await mac.holds(text("older b.md"))));
+    // Now they do. It looks the same here, but not to the other device
+    await sync(phone, mac);
+    const results = await processNoteFiles(mac, "import");
+    assert.equal(results["b.md.edtz"].state, "noteMoving");
+    assert.match(describeNoteFiles(Object.values(results), null).join(" "), /import on that device instead\): b\.md\.edtz\.$/);
+    assert.deepEqual(await states(phone, "import"), { "b.md.edtz": "imported" });
+    await sync(phone, mac);
+    assert.deepEqual(await states(mac, "import"), { "b.md.edtz": "imported" });
+    assert.deepEqual(await states(mac, "remove"), { "b.md.edtz": "removed" });
+    assert.deepEqual(await mac.texts("b.md"), [text("older a.md"), noise(1, 300)]);
+});
+
+test("files that are read wrong while checking don't affect later saves", async () => {
+    for (const filename of ["events.edth", "recent.edth"]) {
+        const [mac, phone] = setup("Mac", "iPhone");
+        await phone.save("a.md", text("first"));
+        await phone.rename("a.md", "b.md");
+        await phone.wait(20 * MINUTE);
+        await phone.save("a.md", text("second"));
+        await sync(phone, mac);
+        await mac.wait(MINUTE);
+        await putNoteFile(mac, "a.md.edtz", [text("old second")]);
+        const { read } = mac.vault;
+        mac.vault.read = async path => (await read.call(mac.vault, path)).slice(0, (path.startsWith("History/iPhone") && path.endsWith("/" + filename)) ? 50 : undefined);
+        for (const action of ["check", "import"]) {
+            await assert.rejects(states(mac, action), /Can't read/);
+            await mac.store.check();
+        }
+        mac.vault.read = read;
+        await mac.save("a.md", text("third"));
+        assert.deepEqual(await mac.texts("a.md"), [text("second"), text("third")]);
+        mac.restart();
+        assert.deepEqual(await mac.texts("a.md"), [text("second"), text("third")]);
+        assert.deepEqual(await mac.texts("b.md"), [text("first")]);
+    }
+});
+
+test("nothing is imported or removed while the history of this device can't be repaired", async () => {
+    const [mac] = setup("Mac");
+    await mac.save("a.md", text("first"));
+    await mac.rename("a.md", "b.md");
+    await mac.wait(20 * MINUTE);
+    await mac.save("a.md", text("second"));
+    await putNoteFile(mac, "a.md.edtz", [text("old second")]);
+    const path = mac.historyPaths().find(path => path.endsWith("/events.edth"));
+    const { data, stat } = mac.vault.files.get(path);
+    mac.vault.put(path, data.slice(0, 50), stat.mtime);
+    mac.durable = {};
+    mac.vault.failWrites = true;
+    await assert.rejects(states(mac, "import"));
+    mac.vault.failWrites = false;
+    // It's repaired now, but it can't tell after a restart
+    await assert.rejects(states(mac, "import"), /is damaged/);
+    mac.vault.files.delete(path);
+    await mac.wait(20 * MINUTE);
+    assert.deepEqual(await states(mac, "import"), { "a.md.edtz": "imported" });
+    assert.deepEqual(await mac.texts("a.md"), [text("old second"), text("second")]);
+    assert.deepEqual(await mac.texts("b.md"), [text("first")]);
+});
+
+test("old files aren't removed if what's repaired isn't saved well", async () => {
+    for (const isOnce of [true, false]) {
+        const [mac] = setup("Mac");
+        await putNoteFile(mac, "a.md.edtz", [noise(1, 500), noise(2, 500)]);
+        mac.vault.put("a.md", noise(2, 500));
+        await states(mac, "import");
+        const path = mac.historyPaths().find(path => path.endsWith("/1.edth"));
+        const { data, stat } = mac.vault.files.get(path);
+        mac.vault.put(path, data.slice(0, 50), stat.mtime);
+        // The copies don't work either
+        mac.durable = new Proxy({}, { set: () => true, get: () => undefined });
+        const { write } = mac.vault;
+        let n = 0;
+        mac.vault.write = async (path, data) => await write.call(mac.vault, path, (path.endsWith("/recent.edth") && (!isOnce || (n++ == 0))) ? data.slice(0, 50) : data);
+        const result = await states(mac, "remove").catch(e => e.message);
+        mac.vault.write = write;
+        mac.restart();
+        if (mac.vault.trashed.length > 0) {
+            assert.deepEqual(await mac.texts("a.md"), [noise(1, 500), noise(2, 500)]);
+        } else {
+            assert.ok((result["a.md.edtz"] == "pending") || /read back/.test(result), JSON.stringify(result));
+        }
+    }
+});
+
+test("what's imported is compared as it is on disk", async () => {
+    const [mac] = setup("Mac");
+    await putNoteFile(mac, "a.md.edtz", [noise(1, 500), noise(2, 500)]);
+    mac.vault.put("a.md", noise(2, 500));
+    const { read, write } = mac.vault;
+    const reads = [];
+    mac.vault.read = async path => { reads.push(path); return await read.call(mac.vault, path); };
+    mac.vault.write = async (path, data) => await write.call(mac.vault, path, path.endsWith("/1.edth") ? data.slice(0, 50) : data);
+    assert.deepEqual(await states(mac, "import"), { "a.md.edtz": "imported" });
+    assert.ok(reads.some(path => path.endsWith("/1.edth")));
+    // It was found to be damaged, and saved again in another file
+    mac.restart();
+    assert.deepEqual(await mac.texts("a.md"), [noise(1, 500), noise(2, 500)]);
+});
+
+test("an old file with two versions in the same second doesn't stop the rest", async () => {
+    const [mac] = setup("Mac");
+    const start = mac.clock.now - DAY;
+    for (const name of ["a.md", "b.md"]) { mac.vault.put(name, text(name)); }
+    await putNoteFile(mac, "a.md.edtz", [noise(1, 300)], start - MINUTE);
+    await states(mac, "import");
+    const zip = await JSZip.loadAsync(await (await HistoryChain.fromVersions([start - MINUTE, start].map((time, i) => ({ time, text: noise(i + 1, 300) })))).toData());
+    const names = Object.keys(zip.files), newest = names.find(name => name.endsWith("$")) ?? names[names.length - 1];
+    const other = newest.endsWith("$") ? newest.slice(0, -1) : newest + "$";
+    zip.file(other, await zip.file(newest).async("uint8array"));
+    mac.vault.put("a.md.edtz", await zip.generateAsync({ type: "arraybuffer" }));
+    await putNoteFile(mac, "b.md.edtz", [text("b.md")]);
+    const result = await states(mac, "import");
+    assert.equal(result["b.md.edtz"], "imported");
+    assert.ok(["unreadable", "imported"].includes(result["a.md.edtz"]), JSON.stringify(result));
+});
+
+test("old files are matched with their notes only if it's certain", () => {
+    const stat = { mtime: 1, size: 10 };
+    const files = ["a.md.edtz", "History/a.md.edtz", "History/b.md.edtz", "c.md.edtz", "a.md"].map(path => ({ path, stat }));
+    const find = (...notes) => findNoteFiles(files, "History", path => notes.includes(path));
+    assert.deepEqual(find("a.md", "b.md").map(({ notePath }) => notePath), ["a.md", "a.md", "b.md", null]);
+    // A note in the history folder itself
+    assert.deepEqual(find("b.md", "History/b.md").map(({ notePath }) => notePath), [null, null, null, null]);
+    // Not two of the same note, and never none
+    const found = find("a.md", "b.md", "c.md");
+    assert.deepEqual(takeBatch(found, 100, 100).map(({ path }) => path), ["a.md.edtz", "History/b.md.edtz", "c.md.edtz"]);
+    assert.equal(takeBatch(found, 1, 100).length, 1);
+    assert.equal(takeBatch(found, 100, 2).length, 2);
+    assert.deepEqual(takeBatch([], 1, 1), []);
 });
 
 test("random saves, renames and deletes on several devices", async () => {

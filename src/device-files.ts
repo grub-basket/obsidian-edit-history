@@ -132,6 +132,8 @@ export class DeviceFiles {
     private gapsAt: number | null = null;
     // The closed files that are in another one already and couldn't be deleted
     private readonly undeletable = new Set<string>();
+    // The files that were written and not read since
+    private readonly unchecked = new Set<string>();
     // How many times in a row each file of this device couldn't be read
     private readonly failedReads = new Map<string, number>();
     // Whether the files changed since checkDevice
@@ -161,8 +163,13 @@ export class DeviceFiles {
 
     /**
      * Pick up the files that other devices changed
+     *
+     * @param mustRead the files to read even if they seem the same, to be sure
+     *        of what's on disk: all, or the ones written since they were last
+     *        read. With this it throws if any file can't be read, normally it
+     *        does without those of other devices
      */
-    async refresh(): Promise<void> {
+    async refresh(mustRead: "all" | "written" | null = null): Promise<void> {
         if (this.record == null) {
             const records: (DeviceRecord | null)[] = [this.storage.load(DEVICE_KEY),
                 await this.storage.loadDurable(DEVICE_KEY).catch(e => { logWarn("Can't load the device", e); return null; })];
@@ -176,7 +183,9 @@ export class DeviceFiles {
             }
             present.add(path);
             const known = this.files.get(path);
-            if ((known != undefined) && (known.mtime == mtime) && (known.size == size)) {
+            const isForced = (mustRead == "all") || ((mustRead == "written") && this.unchecked.has(path));
+            const isSame = (known != undefined) && (known.mtime == mtime) && (known.size == size);
+            if (!isForced && isSame) {
                 continue;
             }
             let data: ArrayBuffer;
@@ -191,12 +200,15 @@ export class DeviceFiles {
                     if (count == MAX_FAILED_READS) {
                         this.onUnreadable(path, error);
                     }
+                } else if (mustRead != null) {
+                    failed = { path, error };
                 } else {
                     this.onUnreadable(path, error);
                 }
                 continue;
             }
             this.failedReads.delete(path);
+            this.unchecked.delete(path);
             let file: HistoryFile | null = null;
             try {
                 file = await HistoryFile.load(data);
@@ -210,6 +222,12 @@ export class DeviceFiles {
                     failed = { path, error };
                     continue;
                 }
+                if (isSame && (known?.file != null) && !this.maybeOwn(path)) {
+                    // It may have been read wrong. What's in memory is right for
+                    // saves, but it isn't certain that it's on disk
+                    failed = { path, error: e };
+                    continue;
+                }
                 this.onUnreadable(path, e);
             }
             this.setFile(path, { mtime, size, file });
@@ -218,6 +236,7 @@ export class DeviceFiles {
         for (const path of Array.from(this.files.keys())) {
             if (!present.has(path)) {
                 this.setFile(path, null);
+                this.unchecked.delete(path);
                 this.isChanged = true;
             }
         }
@@ -275,6 +294,40 @@ export class DeviceFiles {
      */
     isIncomplete(): boolean {
         return this.apartAt != null;
+    }
+
+    /**
+     * @return the id of this device, null if it has saved nothing yet
+     */
+    getDeviceId(): string | null {
+        return this.device?.id ?? null;
+    }
+
+    /**
+     * @return true if some files were written and not read since
+     */
+    hasUnchecked(): boolean {
+        return this.unchecked.size > 0;
+    }
+
+    /**
+     * Without all the files of every device, history can look like it's of
+     * another note: the one that had the name before. What's saved then can stay
+     * that way, so what can wait should.
+     *
+     * @return why where the notes are isn't certain now, null if it is
+     */
+    getDoubt(): string | null {
+        if (this.rescue != null) {
+            return "Some history of this device has to be saved again first. Try again later";
+        }
+        const damaged = Array.from(this.files).find(([path, { file }]) => (file == null) && (splitPath(path)[1] == EVENTS_FILENAME));
+        if (damaged != undefined) {
+            return damaged[0] + " is damaged, or hasn't synced completely. Open Obsidian on the device it's named after, let it sync and try again. Only if it's damaged there too, move it out of the vault";
+        }
+        const isMissing = Array.from(this.getArrived()).some(([id, arrived]) =>
+            this.getGaps(id, arrived).some(gap => (this.gaps[gap] ?? 0) < GAP_TIMEOUT));
+        return isMissing ? "Some history files of another device haven't synced yet, or are damaged. Try again in a while" : null;
     }
 
     private checkComplete() {
@@ -380,14 +433,32 @@ export class DeviceFiles {
 
         // Too large: close it as it was, and start a new one with just this
         // version. If this is interrupted, what's in two files shows once
-        const names = this.getOwnFilenames().concat(recent.info?.others ?? []);
-        await this.write(Math.max(0, ...names.map(name => getClosedNumber(name) ?? 0)) + 1 + HISTORY_FILE_EXT, recent.copy());
+        await this.write(this.getNextClosedFilename(), recent.copy());
         await this.combineClosed();
         const newFile = new HistoryFile();
         const newStored = await this.extendChain(undefined, notePath, note ?? stored.start.note, version, keepFrom);
         newFile.add(newStored);
         await this.write(RECENT_FILENAME, newFile);
         return { note: newStored.start.note, closed: true };
+    }
+
+    /**
+     * Save whole chains in a closed file of their own.
+     *
+     * @param chains note is the id of the note, undefined if it's a new one
+     */
+    async addChains(chains: { notePath: string, note: string | undefined, chain: HistoryChain }[]): Promise<void> {
+        this.checkComplete();
+        const device = this.device ?? this.createDevice();
+        if (device.next + chains.length - 1 > device.reserved) {
+            await this.writeEvents(this.getOwnFile(EVENTS_FILENAME)?.events ?? [], chains.length);
+        }
+        const file = new HistoryFile();
+        for (const { notePath, note, chain } of chains) {
+            const position = await this.takePosition();
+            file.add({ start: { ...position, note: note ?? getLogId(position), path: notePath }, chain });
+        }
+        await this.write(this.getNextClosedFilename(), file);
     }
 
     /**
@@ -524,6 +595,11 @@ export class DeviceFiles {
         return Array.from(this.files.keys()).map(splitPath).filter(([folder]) => folder == this.device?.folder).map(([_, filename]) => filename);
     }
 
+    private getNextClosedFilename(): string {
+        const names = this.getOwnFilenames().concat(this.getOwnFile(RECENT_FILENAME)?.info?.others ?? []);
+        return Math.max(0, ...names.map(name => getClosedNumber(name) ?? 0)) + 1 + HISTORY_FILE_EXT;
+    }
+
     private getClosedNumbers(): number[] {
         return this.getOwnFilenames().map(getClosedNumber).filter((n): n is number => n != null).sort((a, b) => a - b);
     }
@@ -632,10 +708,13 @@ export class DeviceFiles {
         return { device: device.id, seq: device.next++, seen };
     }
 
-    private async writeEvents(events: HistoryEvent[]): Promise<void> {
+    /**
+     * @param count how many numbers are about to be used
+     */
+    private async writeEvents(events: HistoryEvent[], count = 0): Promise<void> {
         const file = new HistoryFile();
         file.events = events;
-        const reserved = this.device!.next - 1 + RESERVE_COUNT;
+        const reserved = this.device!.next - 1 + count + RESERVE_COUNT;
         await this.write(EVENTS_FILENAME, file, reserved);
         this.device!.reserved = reserved;
     }
@@ -681,6 +760,7 @@ export class DeviceFiles {
 
     private setWritten(filepath: string, data: ArrayBuffer, file: HistoryFile) {
         const stat = this.vault.getFile(filepath)?.stat;
+        this.unchecked.add(filepath);
         this.setFile(filepath, { mtime: stat?.mtime ?? -1, size: stat?.size ?? data.byteLength, file });
     }
 

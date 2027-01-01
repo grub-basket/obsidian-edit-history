@@ -63,6 +63,13 @@ Don't edit these files, or delete only some of them. If a device finds that its 
 
 Earlier versions of the plugin saved one .edtz file per note. Those are still shown together with the new history, but nothing is added to them, and the limits in the settings don't apply to them.
 
+While there are any, the settings have a "History from earlier versions" section with three buttons:
+- Import copies them to the new history files, then reads everything back and compares every edit. Doing it on one device is enough: if two do it before they sync, the history takes up twice the space, though it's shown once. The .edtz files stay.
+- Check tells how many are imported, and changes nothing.
+- Remove checks them again and, after asking, deletes the ones that are fully imported. They go to the trash, or wherever Obsidian is set to put deleted files. Update the plugin on all your devices and let the import sync before doing this.
+
+Files that are damaged, even in part, or whose note isn't in the vault are listed and left alone. So are the ones of notes that another device renamed or deleted, until that syncs. If one is still skipped after that, import on the other device. Edits over the limits in the settings aren't imported, and go away with the .edtz file when it's removed.
+
 ### Format
 
 An .edth file is a zip file with diffs using [diff-match-patch](https://github.com/google/diff-match-patch), and an `index.json` telling which entries belong to which note.
@@ -80,7 +87,8 @@ Each entry in the file is in a folder per note, and named after the UTC epoch in
 ### Unreleased
 - Changed: history is now saved in a few files per device, in the history folder, instead of one file per note. Two devices never write the same file, so no history is lost to sync conflicts, and there are far fewer files to sync. Update the plugin on all your devices: older versions don't show the new history.
 - Changed: with "History folder" empty, history now goes to "Edit History" instead of next to each note. Existing .edtz files stay where they are and are still shown.
-- Changed: the history of a deleted note is hidden at once and erased after 7 days (or once no other file has its old name), instead of erased at once. It comes back if the note does. If no device saw the note being deleted, its history is only hidden. An .edtz file is still deleted with its note.
+- Changed: the history of a deleted note is hidden at once and erased after 7 days (or once no other file has its old name), instead of erased at once. It comes back if the note does. If no device saw the note being deleted, its history is only hidden. An .edtz file is still deleted at once with its note, but once imported its history is kept those 7 days too.
+- Added: buttons in the settings to import the .edtz files of earlier versions, check them, and remove the ones imported.
 - Fixed: an edit in the same second as the previous one wasn't saved.
 
 ### 0.3.2 (fork)

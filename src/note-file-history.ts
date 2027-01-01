@@ -2,8 +2,7 @@ import { App, normalizePath, TFile } from "obsidian";
 import type { NoteFileHistory } from "./device-history-store";
 import { HistoryChain } from "./history-chain";
 import { logDbg, logInfo } from "./log";
-
-export const NOTE_FILE_EXT = ".edtz";
+import { NOTE_FILE_EXT } from "./note-file-import";
 
 /**
  * The history saved by earlier versions: one file per note, either next to the

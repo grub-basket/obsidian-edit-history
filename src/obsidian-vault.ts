@@ -2,7 +2,7 @@ import { App, normalizePath, Platform, TAbstractFile, TFile, TFolder } from "obs
 import { HISTORY_FILE_EXT } from "./history-file";
 import { DeviceStorage, HistoryVault, HistoryWriteError } from "./history-store";
 import { logError, logWarn } from "./log";
-import { NOTE_FILE_EXT } from "./note-file-history";
+import { NOTE_FILE_EXT } from "./note-file-import";
 
 // How long after a file is deleted Obsidian may take to tell
 const DELETE_EVENT_DELAY = 60 * 1000;
@@ -57,6 +57,19 @@ export class ObsidianVault implements HistoryVault {
 
     async remove(path: string): Promise<void> {
         await this.app.vault.delete(this.getExisting(path));
+    }
+
+    async trash(path: string): Promise<void> {
+        const file = this.getExisting(path);
+        const fileManager = this.app.fileManager as any;
+        if (typeof fileManager.trashFile != "function") {
+            // Obsidian before 1.6.6
+            await this.app.vault.trash(file, true);
+        } else if (await fileManager.trashFile(file) === false) {
+            // The system trash refused it, eg in a network drive. Since 1.15.1
+            // the file stays where it was
+            await this.app.vault.trash(file, false);
+        }
     }
 
     private getExisting(path: string): TFile {

@@ -94,6 +94,10 @@ export interface HistoryVault {
      */
     write(path: string, data: ArrayBuffer): Promise<void>;
     remove(path: string): Promise<void>;
+    /**
+     * Remove a file the way the user chose for deleted files
+     */
+    trash(path: string): Promise<void>;
 }
 
 /**

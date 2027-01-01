@@ -41,6 +41,8 @@ import { HistoryChain } from "./src/history-chain";
 import { DeletedFile, HistoryLimits, HistoryWriteError } from "./src/history-store";
 import { debugLevels, hookLogFunctions, logDbg, logError, logInfo, logWarn } from "./src/log";
 import { VaultNoteFileHistory } from "./src/note-file-history";
+import { findNoteFiles, NoteFile, NoteFileResult, takeBatch } from "./src/note-file-import";
+import { countFiles, describeNoteFiles } from "./src/note-file-report";
 import { DeleteWatcher, getDeviceName, isHistoryFile, moveFiles, ObsidianDeviceStorage, ObsidianVault, planFolderMoves } from "./src/obsidian-vault";
 
 function debugbreak() {
@@ -121,6 +123,11 @@ const DEFAULT_HISTORY_FOLDER = "Edit History";
 // How often to compare the history with the notes, see DeviceHistoryStore.check
 const HISTORY_CHECK_INTERVAL_MS = 60 * 1000;
 
+// How many history files of earlier versions to go through at once. Edits wait
+// meanwhile, and what's imported at once goes in the same file
+const NOTE_FILE_BATCH_SIZE = 1024 * 1024;
+const NOTE_FILE_BATCH_COUNT = 1000;
+
 const DEFAULT_SETTINGS: EditHistorySettings = {
     minSecondsBetweenEdits: "60",
     maxEditAge: "0",
@@ -197,6 +204,9 @@ export default class EditHistory extends Plugin {
     // Runs a task on the vault event queue (set in onload), so history folder
     // moves don't interleave with history writes
     runOnVaultQueue: (task: () => Promise<void>) => Promise<void>;
+    // Whether the history files of earlier versions are being gone through
+    isProcessingNoteFiles = false;
+    isUnloaded = false;
 
     createHistoryStore(): DeviceHistoryStore {
         const vault = new ObsidianVault(this.app);
@@ -460,6 +470,68 @@ export default class EditHistory extends Plugin {
             }
             new Notice(message, (moved == moves.length) ? 5000 : 0);
         });
+    }
+
+    /**
+     * @return the history files saved by earlier versions
+     */
+    getNoteFiles(): NoteFile[] {
+        return findNoteFiles(this.app.vault.getFiles(), this.editHistoryRootFolder,
+            (path) => this.app.vault.getAbstractFileByPath(path) instanceof TFile);
+    }
+
+    /**
+     * Go through all the history files saved by earlier versions, some at a
+     * time so edits don't wait for long.
+     *
+     * @return how each one is, and why it stopped before the end, if it did
+     */
+    async processNoteFiles(action: "check" | "import" | "remove"): Promise<{ results: NoteFileResult[], error: string | null }> {
+        const results: NoteFileResult[] = [];
+        let error: string | null = null;
+        const label = { check: "Checking", import: "Importing", remove: "Removing" }[action];
+        const total = this.getNoteFiles().length;
+        const notice = new Notice("", 0);
+        let count = 0;
+        const onFile = () => {
+            if (this.isUnloaded) {
+                throw new Error("the plugin was turned off");
+            }
+            if (count % 50 == 0) {
+                notice.setMessage("Edit History: " + label + " old history files, " + count + " of " + total + "...");
+            }
+            count++;
+        };
+        this.isProcessingNoteFiles = true;
+        try {
+            const done = new Set<string>();
+            for (let isLast = false; !isLast && (error == null);) {
+                await this.runOnVaultQueue(async () => {
+                    try {
+                        // Files can change between batches
+                        const batch = takeBatch(this.getNoteFiles().filter(({ path }) => !done.has(path)), NOTE_FILE_BATCH_SIZE, NOTE_FILE_BATCH_COUNT);
+                        isLast = (batch.length == 0);
+                        if (!isLast) {
+                            results.push(...await this.historyStore.processNoteFiles(batch, action, this.historyLimits, done.size == 0, onFile));
+                            batch.forEach(({ path }) => done.add(path));
+                        }
+                    } catch (e) {
+                        logError("Can't go on with the old history files", e);
+                        const reason = (e instanceof HistoryWriteError) ? e.reason : e;
+                        error = (reason instanceof Error) ? reason.message : String(reason);
+                    }
+                });
+            }
+        } finally {
+            notice.hide();
+            this.isProcessingNoteFiles = false;
+        }
+        const left = results.filter(({ state }) => (state != "imported") && (state != "removed"));
+        if (left.length > 0) {
+            logWarn("Old history files that weren't imported or removed:", left);
+        }
+        this.updateStatusBar();
+        return { results, error };
     }
 
     /**
@@ -965,6 +1037,7 @@ export default class EditHistory extends Plugin {
 
     onunload() {
         logInfo("unload");
+        this.isUnloaded = true;
     }
 }
 
@@ -1835,13 +1908,14 @@ class EditHistoryModal extends Modal {
 
 /**
  * Yes/no question in a modal. ask() resolves true only when the confirm
- * button is pressed; closing the modal any other way resolves false
+ * button is pressed; closing the modal any other way resolves false. Without
+ * confirmText it only tells something
  */
 class ConfirmModal extends Modal {
     private confirmed = false;
     private resolve: ((confirmed: boolean) => void) | null = null;
 
-    constructor(app: App, private title: string, private message: string, private confirmText: string) {
+    constructor(app: App, private title: string, private paragraphs: string[], private confirmText: string | null) {
         super(app);
     }
 
@@ -1854,18 +1928,21 @@ class ConfirmModal extends Modal {
 
     onOpen() {
         this.titleEl.setText(this.title);
-        this.contentEl.createEl("p", { text: this.message });
-        new Setting(this.contentEl)
+        this.paragraphs.forEach(text => this.contentEl.createEl("p", { text }));
+        const { confirmText } = this;
+        const buttons = new Setting(this.contentEl)
             .addButton(button => button
-                .setButtonText("Cancel")
-                .onClick(() => this.close()))
-            .addButton(button => button
-                .setButtonText(this.confirmText)
+                .setButtonText((confirmText == null) ? "Close" : "Cancel")
+                .onClick(() => this.close()));
+        if (confirmText != null) {
+            buttons.addButton(button => button
+                .setButtonText(confirmText)
                 .setCta()
                 .onClick(() => {
                     this.confirmed = true;
                     this.close();
                 }));
+        }
     }
 
     onClose() {
@@ -1915,6 +1992,56 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
         super(app, plugin);
         this.plugin = plugin;
     }
+
+    /**
+     * What can be done with the history files of earlier versions, if any
+     */
+    private displayNoteFiles(containerEl: HTMLElement) {
+        const { plugin } = this;
+        const count = plugin.getNoteFiles().length;
+        if (count == 0) {
+            return;
+        }
+        const tell = (title: string, { results, error }: { results: NoteFileResult[], error: string | null }) =>
+            new ConfirmModal(this.app, (error == null) ? title : "Stopped before the end", describeNoteFiles(results, error), null).ask();
+        const addAction = (setting: Setting, name: string, action: () => Promise<unknown>) => setting.addButton(button => button
+            .setButtonText(name)
+            .onClick(async () => {
+                if (plugin.isProcessingNoteFiles) {
+                    new Notice("Edit History is still going through the old history files.");
+                    return;
+                }
+                await action();
+                // Settings may be closed or in another tab by now
+                if (containerEl.isShown()) {
+                    const { scrollTop } = containerEl;
+                    this.display();
+                    containerEl.scrollTop = scrollTop;
+                }
+            }));
+        const setting = new Setting(containerEl)
+            .setName("History from earlier versions")
+            .setDesc("Earlier versions saved one .edtz file per note, and this vault still has " + countFiles(count) +
+                " like that. They're shown too, but the limits above don't apply to them. Import copies them to the new history files and checks every edit, doing it on one device is enough. Check only tells how they are. Remove deletes the ones already imported.");
+        addAction(setting, "Import", async () => tell("History imported", await plugin.processNoteFiles("import")));
+        addAction(setting, "Check", async () => tell("History from earlier versions", await plugin.processNoteFiles("check")));
+        addAction(setting, "Remove", async () => {
+            const checked = await plugin.processNoteFiles("check");
+            const numImported = checked.results.filter(({ state }) => state == "imported").length;
+            if ((numImported == 0) || (checked.error != null)) {
+                return await tell("Nothing was removed", checked);
+            }
+            const confirmed = await new ConfirmModal(this.app, "Remove " + countFiles(numImported) + "?", [
+                ...describeNoteFiles(checked.results, null),
+                "The imported files go where Obsidian puts deleted files: the trash, unless it's set to delete them for good. The rest stay.",
+                "Update the plugin on all your devices first, and let the import sync to them: earlier versions only show the old files.",
+            ], "Remove").ask();
+            if (confirmed) {
+                await tell("Old history files removed", await plugin.processNoteFiles("remove"));
+            }
+        });
+    }
+
     hide(): any {
         logInfo("hide");
         super.hide();
@@ -2100,8 +2227,7 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
 
         const historyFolderDesc = createFragment(frag => {
             frag.appendText("Where history is saved, inside this vault. Each of your devices keeps a few files in a folder of its own there, and shows the history of all of them. ");
-            frag.appendText("Type a folder and press Apply; changing it moves the existing history files. ");
-            frag.appendText("History saved by earlier versions, in an .edtz file per note, is still shown.");
+            frag.appendText("Type a folder and press Apply; changing it moves the existing history files.");
         });
         let historyFolderText: TextComponent;
         let applying = false;
@@ -2128,7 +2254,7 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
                 const count = planFolderMoves(this.app, current, folder).length;
                 const confirmed = (count == 0) || await new ConfirmModal(this.app,
                     "Move history files?",
-                    "Move " + count + " history file" + ((count == 1) ? "" : "s") + " from \"" + current + "\" to \"" + folder + "\"? Nothing is overwritten.",
+                    ["Move " + count + " history file" + ((count == 1) ? "" : "s") + " from \"" + current + "\" to \"" + folder + "\"? Nothing is overwritten."],
                     "Move").ask();
                 if (!confirmed) {
                     historyFolderText.setValue(current);
@@ -2153,6 +2279,8 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
             .addButton(button => button
                 .setButtonText("Apply")
                 .onClick(() => applyHistoryFolder()));
+
+        this.displayNoteFiles(containerEl);
 
         new Setting(containerEl)
             .setName("Skip changes synced from other devices")

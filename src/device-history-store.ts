@@ -1,12 +1,16 @@
 import { ChainRef, DeviceFiles, getNewestTime } from "./device-files";
 import { getEditEpoch } from "./edit-names";
 import { HistoryChain, HistoryVersion } from "./history-chain";
-import { ChainLocation, ChainStart, EventBody, EventIndex, HistoryEvent, movePath } from "./history-events";
+import { ChainLocation, ChainStart, EventBody, EventIndex, HistoryEvent, isMovePending, movePath, sortEvents } from "./history-events";
 import { mergeChains } from "./history-merge";
 import { DeletedFile, DeviceStorage, FileStat, HistoryLimits, HistoryStore, HistoryVault, VaultFile, HistoryWriteError } from "./history-store";
 import { logError, logInfo, logWarn } from "./log";
+import { NOTE_FILE_EXT, NoteFile, NoteFileResult } from "./note-file-import";
 
 const MINUTE = 60 * 1000;
+// How many times what was just saved is read back, while it's damaged and saved
+// again each time
+const MAX_READ_BACKS = 3;
 // How long a note has to be missing to be logged as deleted. When a rename
 // syncs, or a note is locked, it's gone for a moment before the event arrives
 const DELETE_DELAY = 10 * MINUTE;
@@ -75,6 +79,24 @@ function getNewest<T extends { chain: HistoryChain }>(chains: T[]): T {
     return chains.reduce((a, b) => (getNewestTime(b.chain) > getNewestTime(a.chain)) ? b : a);
 }
 
+/**
+ * @return the same for the same version in different chains, see mergeVersions
+ */
+function getVersionKey({ time, trueTime, text }: HistoryVersion): string {
+    return (trueTime ?? time) + " " + text;
+}
+
+/**
+ * @return the keys of all the versions that can be read
+ */
+async function getVersionKeys(chains: HistoryChain[]): Promise<Set<string>> {
+    const keys = new Set<string>();
+    for (const chain of chains) {
+        (await chain.getVersions(() => undefined)).forEach(version => keys.add(getVersionKey(version)));
+    }
+    return keys;
+}
+
 async function getNewestText(chain: HistoryChain): Promise<string> {
     return await chain.getEditData(chain.getEditFilenames()[0]);
 }
@@ -123,6 +145,8 @@ export class DeviceHistoryStore implements HistoryStore {
     // Everything runs one at a time, in order
     private queue: Promise<unknown>;
     private index: { events: HistoryEvent[], index: EventIndex, locations: WeakMap<ChainStart, ChainLocation> } | null = null;
+    // Made from those chains and that index, liveAt only has the live ones
+    private located: { chains: ChainRef[], index: EventIndex, all: LocatedChain[], liveAt: Map<string, LocatedChain[]> } | null = null;
     // When each note was last saved in this session, by note id. The name of a
     // version can have a later time if the clock was changed
     private readonly saveTimes = new Map<string, number>();
@@ -240,8 +264,8 @@ export class DeviceHistoryStore implements HistoryStore {
         }
     }
 
-    private async refresh(): Promise<void> {
-        await this.files.refresh();
+    private async refresh(mustRead: "all" | "written" | null = null): Promise<void> {
+        await this.files.refresh(mustRead);
         const taken = new Map<string, Set<string>>();
         for (const { start, location } of this.getLocated().filter(isLive)) {
             taken.set(location.path, (taken.get(location.path) ?? new Set()).add(start.note));
@@ -545,6 +569,154 @@ export class DeviceHistoryStore implements HistoryStore {
     }
 
     /**
+     * Make sure that what's in memory is what's on disk, and that it's enough
+     * to tell which note each chain is of. Throws if not.
+     *
+     * @param readAll read everything, not only what was written since it was
+     *        last read
+     */
+    private async refreshFromDisk(readAll: boolean): Promise<void> {
+        await this.refresh(readAll ? "all" : "written");
+        // What's damaged is saved again, and that has to be read too
+        for (let i = 0; this.files.hasUnchecked(); i++) {
+            if (i == MAX_READ_BACKS) {
+                throw new Error("The history files can't be read back as they were saved");
+            }
+            await this.refresh("written");
+        }
+        const doubt = this.files.getDoubt();
+        if (doubt != null) {
+            throw new Error(doubt);
+        }
+    }
+
+    /**
+     * Copy the history in files of earlier versions to the files of this
+     * device, or remove the ones copied already. What isn't certain is left as
+     * it is.
+     *
+     * If two devices import the same files before they sync, it's saved twice and
+     * shown once. Dropping one of them isn't safe: the note can have a different
+     * id in each, and then a delete may only be about one.
+     *
+     * @param files no two of the same note, see takeBatch
+     * @param action check: only tell how they are
+     * @param isFirst whether these are the first ones of a run. What's in memory
+     *        isn't enough to remove anything, so everything is read again then
+     * @param onFile called before each file. If it throws this stops
+     * @return how each file is now
+     */
+    processNoteFiles(files: NoteFile[], action: "check" | "import" | "remove", limits: HistoryLimits, isFirst: boolean, onFile: () => void): Promise<NoteFileResult[]> {
+        return this.exclusive(async () => {
+            await this.refreshFromDisk(isFirst);
+            if (!this.files.isIncomplete()) {
+                await this.runWaiting();
+                await this.refreshFromDisk(false);
+            }
+            if (this.files.isIncomplete() || (this.waiting.length > 0)) {
+                throw new Error("The history files of this device are being moved, try again in a few minutes");
+            }
+            const results: NoteFileResult[] = [];
+            const chains: Parameters<DeviceFiles["addChains"]>[0] = [];
+            const events = (action == "import") ? sortEvents(this.files.getEvents()) : [];
+            for (const file of files) {
+                onFile();
+                let { result, missing } = await this.checkNoteFile(file, limits);
+                if ((action == "import") && (missing != null)) {
+                    const notePath = file.notePath!;
+                    const folder = file.path.slice(0, -(notePath + NOTE_FILE_EXT).length);
+                    const getMoved = (path: string) => (this.vault.getFile(path) == null) ? null :
+                        this.vault.getFile(folder + path + NOTE_FILE_EXT)?.stat ?? null;
+                    if (isMovePending(notePath, events, this.files.getDeviceId(), getMoved)) {
+                        results.push({ ...result, state: "noteMoving" });
+                        continue;
+                    }
+                    const text = await this.vault.readText(notePath).catch(e => { logWarn("Can't read the note", notePath, e); return null; });
+                    if (text == null) {
+                        results.push({ ...result, state: "noteUnreadable" });
+                        continue;
+                    }
+                    await this.settlePath(notePath, text);
+                    ({ result, missing } = await this.checkNoteFile(file, limits));
+                    if (missing != null) {
+                        const note = (await this.getChainsAt(notePath)).map(({ start }) => start.note).sort()[0];
+                        chains.push({ notePath, note, chain: missing });
+                    }
+                } else if ((action == "remove") && (result.state == "imported")) {
+                    try {
+                        await this.vault.trash(file.path);
+                        result.state = "removed";
+                    } catch (e) {
+                        logError("Can't remove the imported history file", file.path, e);
+                        result.state = "notRemoved";
+                    }
+                }
+                results.push(result);
+            }
+            if (chains.length == 0) {
+                return results;
+            }
+            await this.files.addChains(chains);
+            // Compare what was written with the originals
+            await this.refreshFromDisk(false);
+            for (let i = 0; i < files.length; i++) {
+                if (results[i].state == "pending") {
+                    results[i] = (await this.checkNoteFile(files[i], limits)).result;
+                }
+            }
+            return results;
+        });
+    }
+
+    /**
+     * @return how the file is, and a chain with its versions that should be in
+     *         the files of the devices and aren't, null if there are none
+     */
+    private async checkNoteFile({ path, notePath }: NoteFile, limits: HistoryLimits): Promise<{ result: NoteFileResult, missing: HistoryChain | null }> {
+        const result: NoteFileResult = { path, state: "imported", versions: 0, overLimits: 0 };
+        if (this.vault.getFile(path) == null) {
+            return { result: { ...result, state: "gone" }, missing: null };
+        }
+        if ((notePath == null) || (this.vault.getFile(notePath) == null)) {
+            return { result: { ...result, state: "noNote" }, missing: null };
+        }
+        let chain: HistoryChain;
+        let versions: HistoryVersion[];
+        try {
+            chain = await HistoryChain.load(await this.vault.read(path), true);
+            versions = await chain.getVersions();
+            if (versions.length == 0) {
+                throw new Error("There are no versions in it");
+            }
+        } catch (e) {
+            logWarn("Can't import history file", path, e);
+            return { result: { ...result, state: "unreadable" }, missing: null };
+        }
+        const saved = (await this.getChainsAt(notePath)).map(ref => ref.chain);
+        const keepFrom = getKeepFrom(this.getEdits([...saved, chain]), limits, this.now());
+        const wanted = versions.filter(({ time }) => time >= keepFrom);
+        const keys = await getVersionKeys(saved);
+        const missing = wanted.filter(version => !keys.has(getVersionKey(version)));
+        result.versions = versions.length;
+        result.overLimits = versions.length - wanted.length;
+        if (missing.length == 0) {
+            return { result, missing: null };
+        }
+        result.state = "pending";
+        if (missing.length < wanted.length) {
+            try {
+                return { result, missing: await HistoryChain.fromVersions(missing) };
+            } catch (e) {
+                // Eg two in the same second
+                logWarn("Can't import history file", path, e);
+                return { result: { ...result, state: "unreadable" }, missing: null };
+            }
+        }
+        chain.removeOlderThan(keepFrom);
+        return { result, missing: chain };
+    }
+
+    /**
      * @return whether the text of a deleted note can go. Any doubt means no
      */
     private canErase(chains: LocatedChain[]): boolean {
@@ -637,7 +809,7 @@ export class DeviceHistoryStore implements HistoryStore {
         }
         await this.logRestored(kept);
         const replaced: LocatedChain[] = [];
-        for (const [note, chains] of Array.from(groupByNote(this.getLocated().filter(chain => isLive(chain) && (chain.location.path == path))))) {
+        for (const [note, chains] of Array.from(groupByNote(this.getLiveAt(path)))) {
             if (await this.isBack(chains, path, text)) {
                 delete this.missing[note];
             } else {
@@ -670,7 +842,7 @@ export class DeviceHistoryStore implements HistoryStore {
             return (isWhole || isSplit || ((kept == undefined) && !(await this.looksLike(chains, home)))) ? null : home;
         }
         if ((kept == undefined) || (this.vault.getFile(kept) == null) ||
-            this.getLocated().some(chain => isLive(chain) && (chain.location.path == kept))) {
+            (this.getLiveAt(kept).length > 0)) {
             return null;
         }
         // If there are files at both paths, there may be two notes that were
@@ -882,16 +1054,40 @@ export class DeviceHistoryStore implements HistoryStore {
         return this.index;
     }
 
+    /**
+     * @return all the chains. The same array until they or the logs change
+     */
     private getLocated(): LocatedChain[] {
+        return this.updateLocated().all;
+    }
+
+    /**
+     * @return the chains that the logs have at the path now
+     */
+    private getLiveAt(path: string): LocatedChain[] {
+        return this.updateLocated().liveAt.get(path) ?? [];
+    }
+
+    private updateLocated() {
         const { index, locations } = this.getLocations();
-        return this.files.getChains().map(ref => {
-            let location = locations.get(ref.start);
-            if (location == undefined) {
-                location = index.locate(ref.start);
-                locations.set(ref.start, location);
-            }
-            return { ...ref, location };
-        });
+        const chains = this.files.getChains();
+        if ((this.located?.chains != chains) || (this.located.index != index)) {
+            const liveAt = new Map<string, LocatedChain[]>();
+            const all = chains.map(ref => {
+                let location = locations.get(ref.start);
+                if (location == undefined) {
+                    location = index.locate(ref.start);
+                    locations.set(ref.start, location);
+                }
+                const chain = { ...ref, location };
+                if (isLive(chain)) {
+                    liveAt.set(location.path, (liveAt.get(location.path) ?? []).concat(chain));
+                }
+                return chain;
+            });
+            this.located = { chains, index, all, liveAt };
+        }
+        return this.located;
     }
 
     /**
@@ -900,7 +1096,7 @@ export class DeviceHistoryStore implements HistoryStore {
      */
     private async getChainsAt(path: string, text?: string): Promise<LocatedChain[]> {
         const result: LocatedChain[] = [];
-        for (const chains of Array.from(groupByNote(this.getLocated().filter(chain => isLive(chain) && (chain.location.path == path))).values())) {
+        for (const chains of Array.from(groupByNote(this.getLiveAt(path)).values())) {
             if (await this.isBack(chains, path, text)) {
                 result.push(...chains);
             }
