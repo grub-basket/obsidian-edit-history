@@ -35,9 +35,16 @@ const enum DiffOp {
 }
 
 import { getEditDate, getEditFileTime, getEditIsDiff, getEditLocalDateStr } from "./src/edit-names";
-import { HistoryChain, HistoryLimits } from "./src/history-chain";
-import { EDIT_HISTORY_FILE_EXT, HistoryStore, HistoryWriteError, NoteFileHistoryStore } from "./src/history-store";
+import { EditHistoryApi } from "./src/api";
+import { DeviceFiles, EVENTS_FILENAME } from "./src/device-files";
+import { DeviceHistoryStore } from "./src/device-history-store";
+import { HistoryChain } from "./src/history-chain";
+import { DeletedFile, HistoryLimits, HistoryWriteError } from "./src/history-store";
 import { debugLevels, hookLogFunctions, logDbg, logError, logInfo, logWarn } from "./src/log";
+import { VaultNoteFileHistory } from "./src/note-file-history";
+import { findNoteFiles, NOTE_FILE_EXT, NoteFile, NoteFileResult, takeBatch } from "./src/note-file-import";
+import { countFiles, describeNoteFiles } from "./src/note-file-report";
+import { DeleteWatcher, getDeviceName, isHistoryFile, moveFiles, ObsidianDeviceStorage, ObsidianVault, planFolderMoves } from "./src/obsidian-vault";
 
 function debugbreak() {
     debugger;
@@ -112,12 +119,25 @@ interface EditHistorySettings {
     // XXX Have color setting for addition fore/back, deletion fore/back 
 }
 
+const DEFAULT_HISTORY_FOLDER = "Edit History";
+
+// How often to compare the history with the notes, see DeviceHistoryStore.check
+const HISTORY_CHECK_INTERVAL_MS = 60 * 1000;
+// Where a stopped plugin leaves the promise of what it still has to do, eg if
+// notes are being locked. Two at once would mix up the files of this device
+const UNLOADED_PROPERTY = "editHistoryUnloaded";
+
+// How many history files of earlier versions to go through at once. Edits wait
+// meanwhile, and what's imported at once goes in the same file
+const NOTE_FILE_BATCH_SIZE = 1024 * 1024;
+const NOTE_FILE_BATCH_COUNT = 1000;
+
 const DEFAULT_SETTINGS: EditHistorySettings = {
     minSecondsBetweenEdits: "60",
     maxEditAge: "0",
     maxEdits: "0",
     maxHistoryFileSizeKB: "0",
-    editHistoryRootFolder: "",
+    editHistoryRootFolder: DEFAULT_HISTORY_FOLDER,
     extensionWhitelist: ".md, .base, .canvas, .txt, .csv, .json, .yaml, .yml, .js, .css, .htm, .html",
     knownExtensions: "",
     extensionScanInterval: "weekly",
@@ -174,20 +194,89 @@ export default class EditHistory extends Plugin {
     // lowercase, empty for none. Note obsidian normalizes paths to use forward
     // slash, so substrings for paths should use forward slashes
     substringBlacklist: string[];
-    // Vault folder holding all the history files, mirroring the note folders,
-    // or "" to keep each history file alongside its note. Set from the
-    // "History folder" setting, which moves existing history files over
+    // Vault folder where each device has a folder with its history files. Set
+    // from the "History folder" setting, which moves existing history files
+    // over
     editHistoryRootFolder: string;
-    noteFileStore: NoteFileHistoryStore = new NoteFileHistoryStore(this.app, () => this.editHistoryRootFolder);
     // Where history is read from and saved to
-    historyStore: HistoryStore = this.noteFileStore;
-    // Folders whose history write failure was already reported this session,
-    // so a folder that can't take history files shows one notice, not one per
-    // edit
-    reportedWriteFailureFolders: Set<string> = new Set();
+    historyStore: DeviceHistoryStore = this.createHistoryStore();
+    // History files that couldn't be read and were already reported this session
+    reportedUnreadable: Set<string> = new Set();
+    // Whether it was already reported this session that history can't be
+    // written, so it shows one notice, not one per edit
+    reportedWriteFailure: boolean = false;
     // Runs a task on the vault event queue (set in onload), so history folder
     // moves don't interleave with history writes
     runOnVaultQueue: (task: () => Promise<void>) => Promise<void>;
+    // Whether the history files of earlier versions are being gone through
+    isProcessingNoteFiles = false;
+    isUnloaded = false;
+
+    readonly api: EditHistoryApi = {
+        version: 1,
+        lock: (paths, task) => this.lock(paths, task)
+    };
+
+    /**
+     * See EditHistoryApi. It all runs on the vault queue, so what happens to
+     * the files meanwhile is only looked at once it's known if they were locked
+     */
+    private lock<T>(paths: string[], task: () => Promise<T>): Promise<T> {
+        return new Promise<T>((resolve, reject) => {
+            this.runOnVaultQueue(async () => {
+                try {
+                    if (this.isUnloaded) {
+                        throw new Error("the plugin was turned off");
+                    }
+                    await this.historyStore.lockNotes(paths);
+                } catch (e) {
+                    logError("Can't take out the history to lock", paths, e);
+                    const reason = (e instanceof HistoryWriteError) ? e.reason : e;
+                    await this.takeInUnlocked(paths);
+                    reject(new Error("Edit History can't lock the history: " + ((reason instanceof Error) ? reason.message : String(reason))));
+                    return;
+                }
+                try {
+                    resolve(await task());
+                } catch (e) {
+                    reject(e);
+                }
+                await this.takeInUnlocked(paths);
+                this.updateStatusBar();
+            });
+        });
+    }
+
+    private async takeInUnlocked(paths: string[]): Promise<void> {
+        if (this.isUnloaded) {
+            // It may have been turned on again since. That one does it
+            return;
+        }
+        // It's tried again later
+        await this.historyStore.takeInUnlocked(paths).catch(e => logError("Can't take in the history of", paths, e));
+    }
+
+    createHistoryStore(): DeviceHistoryStore {
+        const vault = new ObsidianVault(this.app);
+        const storage = new ObsidianDeviceStorage(this.app);
+        const getRootFolder = () => this.editHistoryRootFolder;
+        const onUnreadable = (path: string, e: unknown) => this.reportUnreadableHistory(path, e);
+        return new DeviceHistoryStore(
+            new Promise<void>((resolve) => this.app.workspace.onLayoutReady(resolve)).then(() => (window as any)[UNLOADED_PROPERTY]),
+            new DeviceFiles(vault, storage, getRootFolder, getDeviceName, onUnreadable, Date.now),
+            vault,
+            // Earlier versions saved the history next to each note, or in the
+            // history folder
+            [new VaultNoteFileHistory(this.app, () => ""), new VaultNoteFileHistory(this.app, getRootFolder)],
+            storage,
+            (path) => {
+                const file = vault.getFile(path);
+                return (file != null) && this.keepEditHistoryForFile(file);
+            },
+            onUnreadable,
+            Date.now
+        );
+    }
 
     /**
      * @return true if an edit history file should be kept for this file
@@ -200,12 +289,7 @@ export default class EditHistory extends Plugin {
 
         // The vault will call on change callback on the edit history file when
         // modified using the Obsidian API, trap it so it's ignored downstream
-        if (file.name.endsWith(EDIT_HISTORY_FILE_EXT)) {
-            return false;
-        }
-
-        // Nothing inside the history folder is a note
-        if ((this.editHistoryRootFolder != "") && file.path.startsWith(this.editHistoryRootFolder + "/")) {
+        if (isHistoryFile(file.name)) {
             return false;
         }
 
@@ -301,7 +385,9 @@ export default class EditHistory extends Plugin {
      * non-file view (a custom editor) with no file to track.
      */
     async updateStatusBar() {
-        if ((this.statusBarItemEl == null) || !this.settings.showOnStatusBar) {
+        // Reading the history needs the vault index, this is called again when
+        // the layout is ready
+        if ((this.statusBarItemEl == null) || !this.settings.showOnStatusBar || !this.app.workspace.layoutReady) {
             return;
         }
 
@@ -323,12 +409,16 @@ export default class EditHistory extends Plugin {
         } else {
             let numEdits = 0;
             try {
-                numEdits = (await this.historyStore.open(file.path))?.getEditFilenames().length ?? 0;
+                numEdits = await this.historyStore.countVersions(file.path);
             } catch (e) {
                 logError("Error reading edit history for status bar", file.path, e);
                 this.statusBarItemEl.setText("? edits");
                 this.statusBarItemEl.setAttribute("aria-label", "Edit History: couldn't read the history file");
                 this.statusBarItemEl.toggleClass("mod-clickable", false);
+                return;
+            }
+            if (this.getActiveFileViewFile() != file) {
+                // Switched to another one while counting
                 return;
             }
             text = numEdits + " edits";
@@ -341,13 +431,12 @@ export default class EditHistory extends Plugin {
     }
 
     /**
-     * @return the history folder setting value in canonical form: "" for
-     *         alongside the notes, otherwise a vault path without leading or
-     *         trailing slashes
+     * @return the history folder setting value in canonical form: a vault path
+     *         without leading or trailing slashes, the default one if empty
      */
     normalizeHistoryFolder(folder: string): string {
         const trimmed = folder.trim().replace(/^[/\\]+|[/\\]+$/g, "");
-        return (trimmed == "") ? "" : normalizePath(trimmed);
+        return (trimmed == "") ? DEFAULT_HISTORY_FOLDER : normalizePath(trimmed);
     }
 
     /**
@@ -355,16 +444,13 @@ export default class EditHistory extends Plugin {
      *         or null if it can
      */
     checkHistoryFolder(folder: string): string | null {
-        if (folder == "") {
-            return null;
-        }
         // Obsidian doesn't index dot folders, so history files there could be
         // written but never found again
         if (folder.split("/").some(part => part.startsWith("."))) {
             return "Folder names can't start with a dot: Obsidian doesn't see dot folders, so the history saved there couldn't be read back.";
         }
         const current = this.editHistoryRootFolder;
-        if ((current != "") && (folder.startsWith(current + "/") || current.startsWith(folder + "/"))) {
+        if (folder.startsWith(current + "/") || current.startsWith(folder + "/")) {
             return "The new history folder can't be inside the current one, or contain it.";
         }
         const existing = this.app.vault.getAbstractFileByPath(folder);
@@ -372,11 +458,9 @@ export default class EditHistory extends Plugin {
             return "\"" + folder + "\" is a file, not a folder.";
         }
         if (existing instanceof TFolder) {
-            // History paths mirror note paths, so notes living in the history
-            // folder would get mixed up with the history files
             let hasNotes = false;
             Vault.recurseChildren(existing, (child: TAbstractFile) => {
-                if ((child instanceof TFile) && !child.name.endsWith(EDIT_HISTORY_FILE_EXT)) {
+                if ((child instanceof TFile) && !isHistoryFile(child.name)) {
                     hasNotes = true;
                 }
             });
@@ -394,7 +478,6 @@ export default class EditHistory extends Plugin {
     async changeHistoryFolder(newFolder: string): Promise<void> {
         await this.runOnVaultQueue(async () => {
             const oldFolder = this.editHistoryRootFolder;
-            const moves = this.noteFileStore.planFolderMoves(oldFolder, newFolder);
             this.settings.editHistoryRootFolder = newFolder;
             try {
                 await this.saveSettings();
@@ -407,12 +490,15 @@ export default class EditHistory extends Plugin {
                 new Notice("Edit History: couldn't save the new history folder, so nothing was moved. " + ((e instanceof Error) ? e.message : String(e)), 0);
                 return;
             }
-            this.reportedWriteFailureFolders.clear();
+            this.reportedWriteFailure = false;
 
-            const { moved, copied, skipped, failed } = await this.noteFileStore.moveFiles(moves);
+            const { moves, result } = await this.historyStore.exclusive(async () => {
+                const moves = planFolderMoves(this.app, oldFolder, newFolder);
+                return { moves, result: await moveFiles(this.app, moves) };
+            });
+            const { moved, copied, skipped, failed } = result;
 
-            const where = (newFolder == "") ? "next to each note" : "to \"" + newFolder + "\"";
-            let message = "Edit History: history files are now saved " + where + ".";
+            let message = "Edit History: history files are now saved to \"" + newFolder + "\".";
             if (moves.length > 0) {
                 message += " Moved " + moved + " of " + moves.length + " existing history files.";
             }
@@ -435,24 +521,92 @@ export default class EditHistory extends Plugin {
     }
 
     /**
-     * Tell the user, once per folder per session, that a history file
-     * couldn't be written, eg because the note lives in a read-only or
-     * filtered folder (like a Folder Bridge "notes only" mount). Without this
-     * the failure only reaches the console and history silently stops
+     * @return the history files saved by earlier versions
+     */
+    getNoteFiles(): NoteFile[] {
+        return findNoteFiles(this.app.vault.getFiles(), this.editHistoryRootFolder,
+            (path) => this.app.vault.getAbstractFileByPath(path) instanceof TFile);
+    }
+
+    /**
+     * Go through all the history files saved by earlier versions, some at a
+     * time so edits don't wait for long.
+     *
+     * @return how each one is, and why it stopped before the end, if it did
+     */
+    async processNoteFiles(action: "check" | "import" | "remove"): Promise<{ results: NoteFileResult[], error: string | null }> {
+        const results: NoteFileResult[] = [];
+        let error: string | null = null;
+        const label = { check: "Checking", import: "Importing", remove: "Removing" }[action];
+        const total = this.getNoteFiles().length;
+        const notice = new Notice("", 0);
+        let count = 0;
+        const onFile = () => {
+            if (this.isUnloaded) {
+                throw new Error("the plugin was turned off");
+            }
+            if (count % 50 == 0) {
+                notice.setMessage("Edit History: " + label + " old history files, " + count + " of " + total + "...");
+            }
+            count++;
+        };
+        this.isProcessingNoteFiles = true;
+        try {
+            const done = new Set<string>();
+            for (let isLast = false; !isLast && (error == null);) {
+                await this.runOnVaultQueue(async () => {
+                    try {
+                        // Files can change between batches
+                        const batch = takeBatch(this.getNoteFiles().filter(({ path }) => !done.has(path)), NOTE_FILE_BATCH_SIZE, NOTE_FILE_BATCH_COUNT);
+                        isLast = (batch.length == 0);
+                        if (!isLast) {
+                            results.push(...await this.historyStore.processNoteFiles(batch, action, this.historyLimits, done.size == 0, onFile));
+                            batch.forEach(({ path }) => done.add(path));
+                        }
+                    } catch (e) {
+                        logError("Can't go on with the old history files", e);
+                        const reason = (e instanceof HistoryWriteError) ? e.reason : e;
+                        error = (reason instanceof Error) ? reason.message : String(reason);
+                    }
+                });
+            }
+        } finally {
+            notice.hide();
+            this.isProcessingNoteFiles = false;
+        }
+        const left = results.filter(({ state }) => (state != "imported") && (state != "removed"));
+        if (left.length > 0) {
+            logWarn("Old history files that weren't imported or removed:", left);
+        }
+        this.updateStatusBar();
+        return { results, error };
+    }
+
+    /**
+     * Tell the user, once per session, that history can't be written. Without
+     * this the failure only reaches the console and history silently stops
      */
     reportHistoryWriteFailure(notePath: string, error: unknown) {
         logError("Can't save edit history for", notePath, error);
-        const folder = notePath.substring(0, notePath.lastIndexOf("/"));
-        if (this.reportedWriteFailureFolders.has(folder)) {
+        if (this.reportedWriteFailure) {
             return;
         }
-        this.reportedWriteFailureFolders.add(folder);
+        this.reportedWriteFailure = true;
         const reason = (error instanceof Error) ? error.message : String(error ?? "unknown error");
-        let message = "Edit History couldn't save the history of \"" + notePath + "\": " + reason;
-        if (this.editHistoryRootFolder == "") {
-            message += "\n\nTo keep history for notes in this folder, set a History folder in Edit History's settings. History is then saved inside this vault instead of next to each note.";
+        new Notice("Edit History couldn't save the history of \"" + notePath + "\" in \"" + this.editHistoryRootFolder + "\": " + reason, 0);
+    }
+
+    /**
+     * Tell the user, once per file per session, that some history isn't shown
+     */
+    reportUnreadableHistory(path: string, error: unknown) {
+        logError("Can't read edit history", path, error);
+        if (this.reportedUnreadable.has(path)) {
+            return;
         }
-        new Notice(message, 0);
+        this.reportedUnreadable.add(path);
+        const reason = (error instanceof Error) ? error.message : String(error);
+        new Notice("Edit History can't read the history in \"" + path + "\", so it isn't shown. The file was left as it is. " + reason, 0);
     }
 
     commaSeparatedToList(s: string) {
@@ -488,7 +642,7 @@ export default class EditHistory extends Plugin {
     getVaultExtensions(): string[] {
         const exts = new Set<string>();
         for (const file of this.app.vault.getFiles()) {
-            if (file.name.endsWith(EDIT_HISTORY_FILE_EXT)) {
+            if (isHistoryFile(file.name)) {
                 continue;
             }
             if (file.extension != "") {
@@ -601,7 +755,7 @@ export default class EditHistory extends Plugin {
         this.extensionWhitelist = this.commaSeparatedToList(settings.extensionWhitelist)
         this.knownExtensions = this.commaSeparatedToList(settings.knownExtensions);
         this.substringBlacklist = this.commaSeparatedToList(settings.substringBlacklist);
-        this.editHistoryRootFolder = settings.editHistoryRootFolder;
+        this.editHistoryRootFolder = this.normalizeHistoryFolder(settings.editHistoryRootFolder);
     }
 
     async loadSettings() {
@@ -637,7 +791,7 @@ export default class EditHistory extends Plugin {
         // the handlers running in Obsidian's delivery order, which is the
         // correct one. Edits are human-paced so serializing across files costs
         // nothing in practice.
-        let handlerQueue: Promise<void> = Promise.resolve();
+        let handlerQueue: Promise<void> = (window as any)[UNLOADED_PROPERTY] ?? Promise.resolve();
         const enqueue = (task: () => Promise<void>): void => {
             handlerQueue = handlerQueue
                 .then(task)
@@ -682,20 +836,6 @@ export default class EditHistory extends Plugin {
             // was triggered explicitly in order to force saving pending edits)
             // XXX Abstract this and remove the force flag?
             
-            // Note this uses the history file time and not the entry time (which
-            // requires reading the zipFile and has a DOS date 2-second
-            // inaccuracy and is local time) or the name to timestamp
-            // translation (which is accurate and UTC but requires hitting the
-            // zipFile)
-            
-            // XXX The zipFile date could be cached for later invocations to
-            //     early exit above without even decoding the zipfile path? (but
-            //     requires a per zipFile cache)
-            
-            // XXX Still there can be some minor inaccuracy because the zipFile
-            //     date is not reset, see
-            //     https://github.com/antoniotejada/obsidian-edit-history/issues/15
-
             // XXX This has the issue that edits that are far apart in time 
             //      could appear merged together:
             //      1) An edit A was done at time T but it was too close to
@@ -718,7 +858,7 @@ export default class EditHistory extends Plugin {
             //        unrelated edits when the app is closed before the timer
             //        expires. The timer needs to be per file/editor?
             //     See https://github.com/antoniotejada/obsidian-edit-history/issues/9
-            const lastSaveTime = this.historyStore.getLastSaveTime(notePath);
+            const lastSaveTime = await this.historyStore.getLastSaveTime(notePath);
             if (!force &&
                 (lastSaveTime != null) && ((mtime - lastSaveTime) < this.minMsBetweenEdits)) {
                 logDbg("Need to pass",
@@ -775,16 +915,20 @@ export default class EditHistory extends Plugin {
             // XXX This needs to update when switching panes, etc, or set a timer
             this.statusBarItemEl.setText(numEdits + " edits");
         };
+        const applyLocks = (file: TAbstractFile) => {
+            if (file.name == EVENTS_FILENAME) {
+                enqueue(() => this.historyStore.applyLocks());
+            }
+        };
+        this.registerEvent(this.app.vault.on("modify", applyLocks));
         this.registerEvent(this.app.vault.on("modify", (fileOrFolder: TAbstractFile, force: boolean = false) => {
             // Skip changes Obsidian Sync just downloaded (unless this is a
-            // forced/manual save). Capturing them would write a history file that
-            // Sync then has to upload, and that can conflict with the one the
-            // originating device already synced. The device that made the change
-            // captures it, and that history file syncs across.
-            // XXX Two gaps remain. Restoring a version from Obsidian Sync's own
+            // forced/manual save). The device that made the change captures it,
+            // and its history files sync across, so capturing it again would
+            // only give Sync more to upload.
+            // XXX One gap remains. Restoring a version from Obsidian Sync's own
             //     version history reaches every device as a download, so none
-            //     captures it. And if two devices edit the same note before
-            //     their history files sync, Sync keeps only one of the files.
+            //     captures it.
             if (!force && this.settings.skipSyncedChanges &&
                 (fileOrFolder instanceof TFile) && this.isObsidianSyncDownload(fileOrFolder)) {
                 logDbg("Ignoring change downloaded by Obsidian Sync", fileOrFolder.path);
@@ -799,24 +943,25 @@ export default class EditHistory extends Plugin {
             enqueue(() => processModify(fileOrFolder, force, enqueuedPath, enqueuedMtime));
         }));
 
-        const processRename = async (file: TAbstractFile, oldPath: string) => {
-            logInfo("vault rename path", file.path);
-            // This reports any files or folders modified via the api, ignore
-            // non whitelisted files/folders
+        const processRename = async (file: TAbstractFile, oldPath: string, newPath: string) => {
+            logInfo("vault rename path", newPath);
+            // This reports any files or folders modified via the api
             // Note if a folder is renamed each children will get a call here
             // with the new path
             // A renamed history folder was already followed when the event
             // arrived (see the rename callback below)
-            if (!(this.keepEditHistoryForFile(file))) {
-                logDbg("Ignoring non whitelisted file", file.path);
+            // Files that aren't whitelisted are renamed too: it may be a note
+            // that was, and its history would look like that of a deleted one
+            if (!(file instanceof TFile) || isHistoryFile(file.name)) {
+                logDbg("Ignoring folder or history file", newPath);
                 return;
             }
 
-            await this.historyStore.renameNote(oldPath, file.path);
+            await this.historyStore.renameNote(oldPath, newPath);
         };
-        // oldPath is a stable string; file.path is read when the task runs but
-        // by then any earlier-enqueued modify has already flushed to the old
-        // path, so the history file exists to be moved
+        // Capture the new path now: if the file is renamed again before the
+        // task runs, each rename has to be followed in turn, or two notes that
+        // swap names would get mixed up
         this.registerEvent(this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
             // The history folder (or a folder containing it) was renamed or
             // moved in the file explorer: follow it right away, in memory,
@@ -826,7 +971,7 @@ export default class EditHistory extends Plugin {
             // folder's notes, which Obsidian may report before or after the
             // folder itself) must look them up under the new path
             const rootFolder = this.editHistoryRootFolder;
-            if ((file instanceof TFolder) && (rootFolder != "") &&
+            if ((file instanceof TFolder) &&
                 ((oldPath == rootFolder) || rootFolder.startsWith(oldPath + "/"))) {
                 const newRootFolder = file.path + rootFolder.slice(oldPath.length);
                 logInfo("Renaming history folder, updating settings from",
@@ -836,22 +981,44 @@ export default class EditHistory extends Plugin {
                 enqueue(() => this.saveSettings());
                 return;
             }
-            enqueue(() => processRename(file, oldPath));
+            const newPath = file.path;
+            enqueue(() => processRename(file, oldPath, newPath));
         }));
 
-        const processDelete = async (file: TAbstractFile) => {
+        const deleteWatcher = new DeleteWatcher();
+        this.register(deleteWatcher.start(this.app));
+        const processDelete = async (file: TAbstractFile, deleted: DeletedFile) => {
             logInfo("vault delete path", file.path);
-            // This reports any files or folders modified via the api, ignore
-            // non whitelisted files/folders
-            if (!(this.keepEditHistoryForFile(file))) {
-                logDbg("Ignoring non whitelisted file", file.path);
+            // Files that aren't whitelisted count too, as when renaming
+            if (isHistoryFile(file.name)) {
+                logDbg("Ignoring history file", file.path);
                 return;
             }
-            await this.historyStore.deleteNote(file.path);
+            await this.historyStore.deleteNote(file.path, deleted);
         };
         this.registerEvent(this.app.vault.on("delete", (file: TAbstractFile) => {
-            enqueue(() => processDelete(file));
+            if (file instanceof TFile) {
+                const { mtime, size } = file.stat;
+                const deleted = { mtime, size, time: Date.now(), isInApp: deleteWatcher.isDeleted(file.path) };
+                enqueue(() => processDelete(file, deleted));
+            }
         }));
+
+        // A create event is also sent for every file while the vault loads
+        this.app.workspace.onLayoutReady(() => {
+            this.registerEvent(this.app.vault.on("create", (file: TAbstractFile) => {
+                if (this.keepEditHistoryForFile(file)) {
+                    this.historyStore.fileCreated(file.path);
+                    enqueue(() => this.historyStore.noteCreated(file.path));
+                } else if ((file instanceof TFile) && file.name.endsWith(NOTE_FILE_EXT) && !this.isObsidianSyncDownload(file)) {
+                    this.historyStore.noteFileCreated(file.path);
+                }
+                applyLocks(file);
+            }));
+            // Notes may have been locked on other devices while this was closed
+            enqueue(() => this.historyStore.applyLocks());
+            this.registerInterval(window.setInterval(() => { enqueue(() => this.historyStore.check()); }, HISTORY_CHECK_INTERVAL_MS));
+        });
 
         // XXX Use notices for some information/error messages
 
@@ -929,6 +1096,10 @@ export default class EditHistory extends Plugin {
 
     onunload() {
         logInfo("unload");
+        this.isUnloaded = true;
+        if (this.runOnVaultQueue != undefined) {
+            (window as any)[UNLOADED_PROPERTY] = this.runOnVaultQueue(async () => {}).then(() => this.historyStore.exclusive(async () => {}));
+        }
     }
 }
 
@@ -1104,7 +1275,7 @@ class EditHistoryModal extends Modal {
         // XXX Use human friendly units (KB, MB, GB, etc)
         revStats.setText(
             `${numFiles}/${filepaths.length} edit${(filepaths.length > 1) ? "s " : " "}` +
-            `${fileSize}/${chain.sizeBytes} bytes compressed, ${this.app.workspace.getActiveFile()?.stat.size} note bytes`
+            `${fileSize}/${chain.getCompressedSize()} bytes compressed, ${this.app.workspace.getActiveFile()?.stat.size} note bytes`
         );
     }
 
@@ -1439,7 +1610,14 @@ class EditHistoryModal extends Modal {
         // this.minMsBetweenEdits
         const latestData = await this.app.vault.read(file);
     
-        const chain = await this.plugin.historyStore.open(file.path);
+        const chain = await this.plugin.historyStore.open(file.path).catch(e => {
+            logError("Can't open the edit history of", file.path, e);
+            return undefined;
+        });
+        if (chain === undefined) {
+            contentEl.createEl("p", { text: "Can't read the edit history" });
+            return;
+        }
         if (chain == null) {
             logWarn("No edit history for", file.path);
             contentEl.createEl("p", { text: "No edit history file"});
@@ -1792,13 +1970,14 @@ class EditHistoryModal extends Modal {
 
 /**
  * Yes/no question in a modal. ask() resolves true only when the confirm
- * button is pressed; closing the modal any other way resolves false
+ * button is pressed; closing the modal any other way resolves false. Without
+ * confirmText it only tells something
  */
 class ConfirmModal extends Modal {
     private confirmed = false;
     private resolve: ((confirmed: boolean) => void) | null = null;
 
-    constructor(app: App, private title: string, private message: string, private confirmText: string) {
+    constructor(app: App, private title: string, private paragraphs: string[], private confirmText: string | null) {
         super(app);
     }
 
@@ -1811,18 +1990,21 @@ class ConfirmModal extends Modal {
 
     onOpen() {
         this.titleEl.setText(this.title);
-        this.contentEl.createEl("p", { text: this.message });
-        new Setting(this.contentEl)
+        this.paragraphs.forEach(text => this.contentEl.createEl("p", { text }));
+        const { confirmText } = this;
+        const buttons = new Setting(this.contentEl)
             .addButton(button => button
-                .setButtonText("Cancel")
-                .onClick(() => this.close()))
-            .addButton(button => button
-                .setButtonText(this.confirmText)
+                .setButtonText((confirmText == null) ? "Close" : "Cancel")
+                .onClick(() => this.close()));
+        if (confirmText != null) {
+            buttons.addButton(button => button
+                .setButtonText(confirmText)
                 .setCta()
                 .onClick(() => {
                     this.confirmed = true;
                     this.close();
                 }));
+        }
     }
 
     onClose() {
@@ -1872,6 +2054,56 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
         super(app, plugin);
         this.plugin = plugin;
     }
+
+    /**
+     * What can be done with the history files of earlier versions, if any
+     */
+    private displayNoteFiles(containerEl: HTMLElement) {
+        const { plugin } = this;
+        const count = plugin.getNoteFiles().length;
+        if (count == 0) {
+            return;
+        }
+        const tell = (title: string, { results, error }: { results: NoteFileResult[], error: string | null }) =>
+            new ConfirmModal(this.app, (error == null) ? title : "Stopped before the end", describeNoteFiles(results, error), null).ask();
+        const addAction = (setting: Setting, name: string, action: () => Promise<unknown>) => setting.addButton(button => button
+            .setButtonText(name)
+            .onClick(async () => {
+                if (plugin.isProcessingNoteFiles) {
+                    new Notice("Edit History is still going through the old history files.");
+                    return;
+                }
+                await action();
+                // Settings may be closed or in another tab by now
+                if (containerEl.isShown()) {
+                    const { scrollTop } = containerEl;
+                    this.display();
+                    containerEl.scrollTop = scrollTop;
+                }
+            }));
+        const setting = new Setting(containerEl)
+            .setName("History from earlier versions")
+            .setDesc("Earlier versions saved one .edtz file per note, and this vault still has " + countFiles(count) +
+                " like that. They're shown too, but the limits above don't apply to them. Import copies them to the new history files and checks every edit, doing it on one device is enough. Check only tells how they are. Remove deletes the ones already imported.");
+        addAction(setting, "Import", async () => tell("History imported", await plugin.processNoteFiles("import")));
+        addAction(setting, "Check", async () => tell("History from earlier versions", await plugin.processNoteFiles("check")));
+        addAction(setting, "Remove", async () => {
+            const checked = await plugin.processNoteFiles("check");
+            const numImported = checked.results.filter(({ state }) => state == "imported").length;
+            if ((numImported == 0) || (checked.error != null)) {
+                return await tell("Nothing was removed", checked);
+            }
+            const confirmed = await new ConfirmModal(this.app, "Remove " + countFiles(numImported) + "?", [
+                ...describeNoteFiles(checked.results, null),
+                "The imported files go where Obsidian puts deleted files: the trash, unless it's set to delete them for good. The rest stay.",
+                "Update the plugin on all your devices first, and let the import sync to them: earlier versions only show the old files.",
+            ], "Remove").ask();
+            if (confirmed) {
+                await tell("Old history files removed", await plugin.processNoteFiles("remove"));
+            }
+        });
+    }
+
     hide(): any {
         logInfo("hide");
         super.hide();
@@ -1925,8 +2157,8 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
                 }));
 
         new Setting(containerEl)
-            .setName("Maximum size of the history file (KB)")
-            .setDesc("Maximum size of the history file in kilobytes, set to 0 for no limit. When over the size, edits will be deleted from the history in the next update, older edits first, reducing the edit history file size at the expense of less history.")
+            .setName("Maximum size of the history of a note (KB)")
+            .setDesc("Maximum compressed size of the history of each note in kilobytes, set to 0 for no limit. When over the size, older edits are deleted from the history after later updates. Each device only deletes the edits it saved.")
             .addText(text => text
                 .setPlaceholder(DEFAULT_SETTINGS.maxHistoryFileSizeKB)
                 .setValue(this.plugin.settings.maxHistoryFileSizeKB)
@@ -1949,7 +2181,7 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
         };
         new Setting(containerEl)
             .setName("Tracked file types")
-            .setDesc("Edits are stored for files with these extensions (case insensitive). Click an extension to stop tracking it, use the text box to track a new one. If no extensions are listed, edits are stored for ALL files.\nNote if an extension stops being tracked, old edit history files will need to be removed manually.")
+            .setDesc("Edits are stored for files with these extensions (case insensitive). Click an extension to stop tracking it, use the text box to track a new one. If no extensions are listed, edits are stored for ALL files.\nNote if an extension stops being tracked, the history already saved is kept.")
             .addText(text => {
                 addExtensionText = text;
                 text.setPlaceholder(".xyz");
@@ -2045,7 +2277,7 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
 
         new Setting(containerEl)
                 .setName("Filepath substring blacklist")
-                .setDesc("Comma separated list of substrings of note filepaths to not store edits for (case insensitive). Empty to store edits for all files.\nUse forward slashes as folder separator\nNote if a substring is added, old edit history files will need to be removed manually.")
+                .setDesc("Comma separated list of substrings of note filepaths to not store edits for (case insensitive). Empty to store edits for all files.\nUse forward slashes as folder separator\nNote if a substring is added, the history already saved is kept.")
                 .addText(text => text
                     .setPlaceholder(DEFAULT_SETTINGS.substringBlacklist)
                     .setValue(this.plugin.settings.substringBlacklist)
@@ -2056,10 +2288,8 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
                     }));
 
         const historyFolderDesc = createFragment(frag => {
-            frag.appendText("Where history files are saved. Leave empty to save each one next to its note (Budget.md gets Budget.md.edtz). ");
-            frag.appendText("Set a folder, for example \"Edit History\", to keep all history in one place inside this vault, in the same folder layout as your notes. ");
-            frag.appendText("That's useful for notes in shared or mounted folders, where history files would be visible to others or can't be written. ");
-            frag.appendText("Type a folder and press Apply; changing it moves the existing history files. Don't rename or move folders inside the history folder by hand.");
+            frag.appendText("Where history is saved, inside this vault. Each of your devices keeps a few files in a folder of its own there, and shows the history of all of them. ");
+            frag.appendText("Type a folder and press Apply; changing it moves the existing history files.");
         });
         let historyFolderText: TextComponent;
         let applying = false;
@@ -2083,12 +2313,10 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
             }
             applying = true;
             try {
-                const count = plugin.noteFileStore.planFolderMoves(current, folder).length;
-                const from = (current == "") ? "next to their notes" : "\"" + current + "\"";
-                const to = (folder == "") ? "next to their notes" : "\"" + folder + "\"";
+                const count = planFolderMoves(this.app, current, folder).length;
                 const confirmed = (count == 0) || await new ConfirmModal(this.app,
                     "Move history files?",
-                    "Move " + count + " history file" + ((count == 1) ? "" : "s") + " from " + from + " to " + to + "? Nothing is overwritten.",
+                    ["Move " + count + " history file" + ((count == 1) ? "" : "s") + " from \"" + current + "\" to \"" + folder + "\"? Nothing is overwritten."],
                     "Move").ask();
                 if (!confirmed) {
                     historyFolderText.setValue(current);
@@ -2106,17 +2334,19 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
             .setClass("edit-history-folder-setting")
             .addText(text => {
                 historyFolderText = text;
-                text.setPlaceholder("Next to each note")
-                    .setValue(this.plugin.settings.editHistoryRootFolder);
+                text.setPlaceholder(DEFAULT_HISTORY_FOLDER)
+                    .setValue(this.plugin.editHistoryRootFolder);
                 attachFolderSuggest(this.app, text.inputEl);
             })
             .addButton(button => button
                 .setButtonText("Apply")
                 .onClick(() => applyHistoryFolder()));
 
+        this.displayNoteFiles(containerEl);
+
         new Setting(containerEl)
             .setName("Skip changes synced from other devices")
-            .setDesc("Don't save history for changes that Obsidian Sync downloads from your other devices. Recommended if the plugin is on in all your devices: the device that made the edit saves it, and its history file syncs too if Sync is set to sync all other file types, so saving it again only adds uploads and conflicts. Edits you make on this device aren't affected. Only applies to the official Obsidian Sync.")
+            .setDesc("Don't save history for changes that Obsidian Sync downloads from your other devices. Recommended if the plugin is on in all your devices: the device that made the edit saves it, and its history file syncs too if Sync is set to sync all other file types, so saving it again only adds uploads. Edits you make on this device aren't affected. Only applies to the official Obsidian Sync.")
             .addToggle(toggle => toggle
                 .setValue(this.plugin.settings.skipSyncedChanges)
                 .onChange(async (value) => {
@@ -2179,9 +2409,8 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
 
 
         /* Notes on the "History folder" setting (General section above):
-            - the history folder mirrors the note folders (alternatively a
-              flat folder of hashed names, but that makes renames more
-              involved and history files harder to find by hand)
+            - each device only writes in its own folder in there, see
+              DeviceFiles, so the files never conflict when syncing
             - it can't be a dot folder: Obsidian doesn't index those, so
               createBinary works there but getAbstractFileByPath returns null
               and the file can never be modified or read back via the vault
@@ -2189,9 +2418,9 @@ class EditHistorySettingTab extends PluginSettingTab { plugin:
               moves every history file; moves never overwrite, and a refused
               rename (eg out of a Folder Bridge mount) falls back to a copy
             - renaming or moving the history folder (or a folder containing
-              it) in the file explorer is followed by the rename handler;
-              renaming folders INSIDE it desyncs those history files, which
-              the setting description warns about
+              it) in the file explorer is followed by the rename handler.
+              Device folders can be renamed or moved too, they're found by
+              what's in their files
             - folders emptied by a move are left in place
         */
 
